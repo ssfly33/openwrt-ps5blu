@@ -1,6 +1,6 @@
 # luci-app-ps5blu
 
-在 OpenWrt（25.12 测试）上运行 [`ps5-blu-point`](https://github.com/Gl0ttis/ps5-blu-point) 的 LuCI 插件。项目主页：[`ssfly33/openwrt-ps5blu`](https://github.com/ssfly33/openwrt-ps5blu)，安装包见 [Releases](https://github.com/ssfly33/openwrt-ps5blu/releases)。插件只针对指定的 PS5（按 MAC 精确匹配）进行 DHCPv6 注入；越狱成功后先等待可配置的时间（给 PS5 登录/进入主界面留出时间），再通过 elfldr 自动发送 ELF，等待期间也可在页面手动触发。内置 Payload Manager，支持按 pldmgr / elfldr 端口状态自动待机或注入，并会检查 Payload Manager 是否有新版本。
+在 OpenWrt 24.10 / 25.12 上运行 [`ps5-blu-point`](https://github.com/Gl0ttis/ps5-blu-point) 的 LuCI 插件。项目主页：[`ssfly33/openwrt-ps5blu`](https://github.com/ssfly33/openwrt-ps5blu)，安装包见 [Releases](https://github.com/ssfly33/openwrt-ps5blu/releases)。插件只针对指定的 PS5（按 MAC 精确匹配）进行 DHCPv6 注入；越狱成功后先等待可配置的时间（给 PS5 登录/进入主界面留出时间），再通过 elfldr 自动发送 ELF，等待期间也可在页面手动触发。内置 Payload Manager，支持按 pldmgr / elfldr 端口状态自动待机或注入，并会检查 Payload Manager 是否有新版本。
 
 > 仅用于你拥有的设备与受信任的局域网。上游漏洞利用本身有导致 PS5 崩溃或重启的风险。
 
@@ -10,7 +10,8 @@
 - “负载启动前等待”的默认值由 45 秒改为 **20 秒**；页面提示：如果 PS5 已开启“自动登录”，建议改为 **5 秒**。
 - 页面底部和 README 增加项目、上游 exploit、elfldr、Payload Manager 的源码链接。
 - 新增 OpenWrt 24.10（`ipk`）与 25.12（`apk`）构建工作流，安装包发布在 GitHub Releases。
-- 新增依赖 `curl`（仅用于更新检测）。APK 使用项目签名密钥签名；OpenWrt 25.12 自带安装器需要先导入对应公钥，详见“安装发布包”。
+- 新增依赖 `curl`（仅用于更新检测）。APK 使用项目签名密钥逐包签名；OpenWrt 25.12 自带安装器需要先导入对应公钥，详见“安装发布包”。
+- 构建工作流覆盖 10 种常见 ARM / x86 / x86_64 架构（见“安装发布包”），每种架构分别生成 `ipk` 和 `apk`；安装包文件名带架构名。`ipk` 面向 OpenWrt 24.10.8，`apk` 面向 OpenWrt 25.12.2。
 
 ## 1.2.0 更新
 
@@ -101,7 +102,7 @@ make menuconfig
 make package/luci-app-ps5blu/compile V=s
 ```
 
-生成的包在 `bin/packages/<arch>/base/`（或 `luci/`）下；OpenWrt 25.12 使用 apk 格式（旧版本为 ipk）。GitHub Actions 使用同一份 Makefile 构建 24.10.x 的 `ipk` 和 25.12.x 的 `apk`。也可以直接把 `luci-app-ps5blu/files/` 中的文件复制到路由器上做手工测试：
+生成的包在 `bin/packages/<arch>/base/`（或 `luci/`）下；OpenWrt 25.12 使用 apk 格式（旧版本为 ipk）。GitHub Actions 使用同一份 Makefile 构建 24.10.8 的 `ipk` 和 25.12.2 的 `apk`，覆盖 10 种 ARM / x86 / x86_64 架构。也可以直接把 `luci-app-ps5blu/files/` 中的文件复制到路由器上做手工测试：
 
 ```sh
 # 在路由器上（示意，文件来自宿主机）
@@ -121,10 +122,19 @@ rm -f /tmp/luci-indexcache*
 
 ## 安装发布包
 
-GitHub Releases 提供两组构建，文件名包含版本号：
+GitHub Releases 提供 OpenWrt 24.10.8（`ipk` / opkg）和 25.12.2（`apk` / apk）两组构建，每种格式都按架构分别打包。发布的架构：
 
-- `luci-app-ps5blu_*_all.ipk`：OpenWrt 24.10.x（opkg）。在 LuCI → 系统 → 软件包 → 上传软件包中直接上传即可。
-- `luci-app-ps5blu-*.apk`：OpenWrt 25.12.x（apk）。该版本自带的“上传软件包”不会给 `apk add` 传 `--allow-untrusted`，所以需要先让路由器信任本项目的 APK 公钥（只需一次）：
+`aarch64_cortex-a53`、`aarch64_cortex-a72`、`aarch64_generic`、`arm_cortex-a7`、`arm_cortex-a7_neon-vfpv4`、`arm_cortex-a9`、`arm_cortex-a9_neon`、`arm_cortex-a9_vfpv3-d16`、`i386_pentium4`、`x86_64`。
+
+先在路由器上确认架构，再选择文件名末尾带有对应架构名的包：
+
+```sh
+cat /etc/apk/arch          # OpenWrt 25.12（apk）
+opkg print-architecture    # OpenWrt 24.10（opkg）
+```
+
+- `luci-app-ps5blu_1.3.0-r1_<arch>.ipk`：OpenWrt 24.10.8（opkg）。在 LuCI → 系统 → 软件包 → 上传软件包中直接上传即可。
+- `luci-app-ps5blu-1.3.0-r1_<arch>.apk`：OpenWrt 25.12.2（apk）。该版本自带的“上传软件包”不会给 `apk add` 传 `--allow-untrusted`，所以需要先让路由器信任本项目的 APK 公钥（只需一次）：
 
   ```sh
   mkdir -p /etc/apk/keys
@@ -132,10 +142,10 @@ GitHub Releases 提供两组构建，文件名包含版本号：
     https://raw.githubusercontent.com/ssfly33/openwrt-ps5blu/main/keys/ps5blu-apk.pem
   ```
 
-  如果路由器暂时没有 `curl`，可用 `uclient-fetch -O /etc/apk/keys/ps5blu-apk.pem <上面的 URL>`。导入后即可在 LuCI 中上传 `.apk` 安装；也可以在路由器上执行：
+  如果路由器暂时没有 `curl`，可用 `uclient-fetch -O /etc/apk/keys/ps5blu-apk.pem <上面的 URL>`。导入后即可在 LuCI 中上传对应的 `.apk` 安装；也可以在路由器上执行：
 
   ```sh
-  apk add --allow-untrusted /tmp/luci-app-ps5blu-1.3.0-r1.apk
+  apk add /tmp/luci-app-ps5blu-1.3.0-r1_<arch>.apk
   ```
 
   公钥文件也随 Release 一起提供；未导入公钥时，自带安装器会报 `UNTRUSTED signature`。
@@ -195,9 +205,9 @@ APK 由本项目的私钥签名，与 OpenWrt 官方签名无关。发布页还�
 - 1.2.0 本地验证：daemon 在发送负载前按 `payload_start_delay` 等待；`payload_start_delay=0`、自然倒计时结束、手动触发跳过等待、等待期间停止均按预期工作；重复测试收到 pldmgr.elf 且 SHA-256 一致。
 - 1.2.0 路由器验证（dummy0 假目标）：一次性模式下等待 6 秒后发送；等待中通过 RPC 手动触发立即发送；待机模式下发送后回到待机；三种场景的 `enabled` 状态均符合预期（一次性自动关闭，待机保持开启）。
 - 1.2.0 页面验证：新“负载启动前等待”字段可保存；“立即发送负载”按钮只在等待发送负载阶段显示，点击后成功发送并刷新状态；页面无控制台错误或失败请求。
-- 已按下方 `files/` 手工部署方式在路由器上验证；本次未执行 SDK 的 `make package/.../compile` 构建。
+- 1.3.0 的 OpenWrt 24.10.8 `ipk` 和 25.12.2 `apk` 由 GitHub Actions 的 OpenWrt SDK 构建；工作流对 25.12.2 APK 使用项目私钥逐包签名，并在发布前用 `apk verify` 校验。
 
-未连接真实 PS5：DHCPv6 Solicit/Advertise/Reply、KASLR/越狱调用链、真实 elfldr 加载、pldmgr 的 Autoload 在真实 PS5 上的行为，以及 2.00–13.60 各固件的偏移兼容性均未在本机验证，请按上游说明自行测试并承担风险。
+真实 PS5 上已确认 DHCPv6 越狱和 ELF 发送可用；1.1.0 的实机反馈显示，在 PS5 还停留在用户选择界面时发送 `pldmgr.elf` 会让它过早执行 Autoload，导致部分 ELF 未完整加载。1.2.0/1.3.0 已通过“负载启动前等待”（默认 20 秒）和“立即发送负载”来规避这一问题，建议在真实 PS5 上按“使用步骤”验证；2.00–13.60 各固件的偏移兼容性仍按上游说明自行测试并承担风险。
 
 ## 文件布局
 

@@ -17,7 +17,6 @@ define Package/luci-app-ps5blu
   SUBMENU:=3. Applications
   TITLE:=PS5 Blu-Point jailbreak controller
   DEPENDS:=+luci-base +python3-light +python3-logging +cgi-io +curl
-  PKGARCH:=all
 endef
 
 define Package/luci-app-ps5blu/description

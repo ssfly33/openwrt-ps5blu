@@ -11,20 +11,29 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.openwrt }}, ${{ matrix.format }})
+    name: Build (${{ matrix.openwrt.version }}, ${{ matrix.openwrt.format }}, ${{ matrix.arch }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - openwrt: "24.10.8"
-            arch: "x86_64-24.10.8"
+        arch:
+          - aarch64_cortex-a53
+          - aarch64_cortex-a72
+          - aarch64_generic
+          - arm_cortex-a7
+          - arm_cortex-a7_neon-vfpv4
+          - arm_cortex-a9
+          - arm_cortex-a9_neon
+          - arm_cortex-a9_vfpv3-d16
+          - i386_pentium4
+          - x86_64
+        openwrt:
+          - version: "24.10.8"
             format: "ipk"
-          - openwrt: "25.12.2"
-            arch: "x86_64-25.12.2"
+          - version: "25.12.2"
             format: "apk"
     env:
-      ARCH: ${{ matrix.arch }}
+      ARCH: ${{ matrix.arch }}-${{ matrix.openwrt.version }}
       FEEDNAME: ps5blu
       PACKAGES: luci-app-ps5blu
       V: s
@@ -36,22 +45,75 @@ jobs:
 
       - name: Build package
         uses: openwrt/gh-action-sdk@main
-        env:
-          PRIVATE_KEY: ${{ matrix.format == 'apk' && secrets.PS5BLU_APK_PRIVATE_KEY || '' }}
 
-      - name: Collect package artifacts
+      - name: Collect and name package
         shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          find bin -type f \( -name '*.apk' -o -name '*.ipk' \) -exec cp -v {} dist/ \;
-          test -n "$(ls -A dist)"
+          mapfile -t packages < <(
+            find bin -type f \
+              \( -name 'luci-app-ps5blu-*.apk' -o -name 'luci-app-ps5blu_*.ipk' \) \
+              -print | sort
+          )
+          if [ "${#packages[@]}" -ne 1 ]; then
+            echo "Expected exactly one luci-app-ps5blu package, found ${#packages[@]}" >&2
+            printf '%s\n' "${packages[@]}" >&2 || true
+            exit 1
+          fi
+          cp -v "${packages[0]}" dist/
+          package=$(find dist -maxdepth 1 -type f -print -quit)
+          stem=${package%.*}
+          extension=${package##*.}
+          if [[ "$(basename "$stem")" != *_${TARGET_ARCH} ]]; then
+            mv -v "$package" "${stem}_${TARGET_ARCH}.${extension}"
+          fi
           ls -lh dist
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 1
+
+      - name: Sign and verify APK package
+        if: matrix.openwrt.format == 'apk'
+        shell: bash
+        env:
+          PRIVATE_KEY: ${{ secrets.PS5BLU_APK_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$PRIVATE_KEY"
+          printf '%s\n' "$PRIVATE_KEY" > signing-key.pem
+          chmod 600 signing-key.pem
+
+          # Fail before publishing if the GitHub secret is not the key whose
+          # public half is shipped in keys/ps5blu-apk.pem.
+          openssl pkey -in signing-key.pem -pubout -outform DER \
+            | sha256sum | awk '{print $1}' > .signing-key.sha256
+          openssl pkey -pubin -in keys/ps5blu-apk.pem -outform DER \
+            | sha256sum | awk '{print $1}' > .public-key.sha256
+          diff -u .public-key.sha256 .signing-key.sha256
+
+          apk_file=$(find dist -maxdepth 1 -type f -name '*.apk' -print -quit)
+          test -n "$apk_file"
+          echo "Signing: $apk_file"
+
+          docker run --rm --user 0:0 \
+            -v "$PWD:/work" -w /builder \
+            -e APK_PATH="/work/$apk_file" \
+            --entrypoint /bin/bash \
+            ghcr.io/openwrt/sdk:x86_64-25.12.2 -c '
+              set -euo pipefail
+              export PATH=/builder/staging_dir/host/bin:$PATH
+              apk --allow-untrusted adbsign --sign-key /work/signing-key.pem "$APK_PATH"
+              apk verify --keys-dir /work/keys "$APK_PATH"
+              echo "APK signature verified"
+            '
+
+          rm -f signing-key.pem .signing-key.sha256 .public-key.sha256
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: packages-${{ matrix.openwrt }}-${{ matrix.format }}
+          name: packages-${{ matrix.openwrt.version }}-${{ matrix.openwrt.format }}-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
