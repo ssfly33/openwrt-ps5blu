@@ -91,24 +91,24 @@
 
 ## 构建
 
-把 `openwrt-ps5blu` 目录放到 OpenWrt 源码或 SDK 的 `package/` 下（需要已安装 LuCI feed，以便解析 `luci-base` 依赖）：
+仓库根目录本身不是 OpenWrt 包目录；`luci-app-ps5blu/` 子目录才是包目录。把它放到 OpenWrt 源码或 SDK 的 `package/` 下（需要已安装 LuCI feed，以便解析 `luci-base` 依赖）：
 
 ```sh
-cp -r openwrt-ps5blu package/
+cp -r luci-app-ps5blu package/
 ./scripts/feeds update luci && ./scripts/feeds install -a -p luci   # 如尚未安装
 make menuconfig
 # 选择 LuCI -> 3. Applications -> luci-app-ps5blu
 make package/luci-app-ps5blu/compile V=s
 ```
 
-生成的包在 `bin/packages/<arch>/base/`（或 `luci/`）下；OpenWrt 25.12 使用 apk 格式（旧版本为 ipk）。GitHub Actions 使用同一份 Makefile 构建 24.10.x 的 `ipk` 和 25.12.x 的 `apk`。也可以直接把 `files/` 中的文件复制到路由器上做手工测试：
+生成的包在 `bin/packages/<arch>/base/`（或 `luci/`）下；OpenWrt 25.12 使用 apk 格式（旧版本为 ipk）。GitHub Actions 使用同一份 Makefile 构建 24.10.x 的 `ipk` 和 25.12.x 的 `apk`。也可以直接把 `luci-app-ps5blu/files/` 中的文件复制到路由器上做手工测试：
 
 ```sh
 # 在路由器上（示意，文件来自宿主机）
-cp -r files/etc/* /etc/
-cp -r files/usr/* /usr/
-cp -r files/www/* /www/
-cp -r files/lib/* /lib/
+cp -r luci-app-ps5blu/files/etc/* /etc/
+cp -r luci-app-ps5blu/files/usr/* /usr/
+cp -r luci-app-ps5blu/files/www/* /www/
+cp -r luci-app-ps5blu/files/lib/* /lib/
 chmod 0755 /etc/init.d/ps5blu
 /etc/init.d/ps5blu enable
 chmod 0644 /usr/share/rpcd/ucode/luci.ps5blu /usr/share/rpcd/acl.d/luci-app-ps5blu.json /usr/share/luci/menu.d/luci-app-ps5blu.json /www/luci-static/resources/view/ps5blu/main.js
@@ -117,7 +117,7 @@ mkdir -p /etc/ps5-blu-point/payloads
 rm -f /tmp/luci-indexcache*
 ```
 
-如果从旧的手工部署升级，建议备份 `/etc/config/ps5blu` 后覆盖 `files/` 中的文件，再重启 rpcd。rpcd 插件文件**不能**是 0666 权限，否则 rpcd 会跳过加载（保持 0644）。
+如果从旧的手工部署升级，建议备份 `/etc/config/ps5blu` 后覆盖 `luci-app-ps5blu/files/` 中的文件，再重启 rpcd。rpcd 插件文件**不能**是 0666 权限，否则 rpcd 会跳过加载（保持 0644）。
 
 ## 安装发布包
 
@@ -205,21 +205,23 @@ APK 由本项目的私钥签名，与 OpenWrt 官方签名无关。发布页还�
 openwrt-ps5blu/
 ├── .github/workflows/build.yml
 ├── LICENSE
-├── Makefile
 ├── NOTICE.md
 ├── README.md
 ├── keys/ps5blu-apk.pem
-└── files/
-    ├── etc/config/ps5blu
-    ├── etc/init.d/ps5blu
-    ├── etc/ps5-blu-point/payloads/pldmgr.elf
-    ├── lib/upgrade/keep.d/luci-app-ps5blu
-    ├── usr/libexec/ps5blu/          # 上游 exploit + daemon + firmwares.json
-    ├── usr/share/luci/menu.d/luci-app-ps5blu.json
-    ├── usr/share/rpcd/acl.d/luci-app-ps5blu.json
-    ├── usr/share/rpcd/ucode/luci.ps5blu
-    ├── usr/share/licenses/luci-app-ps5blu/{NOTICE,pldmgr-LICENSE,pldmgr-v0.6.6-source.tar.gz}
-    └── www/luci-static/resources/view/ps5blu/main.js
+└── luci-app-ps5blu/
+    ├── LICENSE
+    ├── Makefile
+    └── files/
+        ├── etc/config/ps5blu
+        ├── etc/init.d/ps5blu
+        ├── etc/ps5-blu-point/payloads/pldmgr.elf
+        ├── lib/upgrade/keep.d/luci-app-ps5blu
+        ├── usr/libexec/ps5blu/          # 上游 exploit + daemon + firmwares.json
+        ├── usr/share/luci/menu.d/luci-app-ps5blu.json
+        ├── usr/share/rpcd/acl.d/luci-app-ps5blu.json
+        ├── usr/share/rpcd/ucode/luci.ps5blu
+        ├── usr/share/licenses/luci-app-ps5blu/{NOTICE,pldmgr-LICENSE,pldmgr-v0.6.6-source.tar.gz}
+        └── www/luci-static/resources/view/ps5blu/main.js
 ```
 
 ## 上游与致谢
