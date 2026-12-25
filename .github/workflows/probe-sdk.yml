@@ -1,18 +1,59 @@
-name: Probe SDK image
+name: Probe APK signing
 
 on:
   workflow_dispatch:
 
 jobs:
-  probe:
+  sign-test:
     runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/openwrt/sdk:x86_64-25.12.2
     steps:
-      - name: Probe host apk tool
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download unsigned APK from earlier build
+        uses: actions/download-artifact@v4
+        with:
+          name: packages-25.12.2-apk
+          run-id: 51816973748
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: unsigned
+
+      - name: Sign with project key using SDK tooling
+        env:
+          PRIVATE_KEY: ${{ secrets.PS5BLU_APK_PRIVATE_KEY }}
+        shell: bash
         run: |
-          set -eux
-          whoami
-          ls -ld /builder
-          find /builder/staging_dir/host/bin -maxdepth 1 -name 'apk*' -ls || true
-          /builder/staging_dir/host/bin/apk --version || true
+          set -euo pipefail
+          test -n "$PRIVATE_KEY"
+          printf '%s\n' "$PRIVATE_KEY" > signing-key.pem
+          chmod 600 signing-key.pem
+          mkdir -p pubkeys signed
+          cp keys/ps5blu-apk.pem pubkeys/
+
+          f=$(find unsigned -type f -name 'luci-app-ps5blu-*.apk' -print -quit)
+          test -n "$f"
+          echo "signing: $f"
+
+          docker run --rm --user 0:0 \
+            -v "$PWD:/work" -w /builder \
+            -e APK_PATH="/work/$f" \
+            --entrypoint /bin/bash \
+            ghcr.io/openwrt/sdk:x86_64-25.12.2 -c '
+              set -euo pipefail
+              export PATH=/builder/staging_dir/host/bin:$PATH
+              apk --version
+              apk --allow-untrusted adbsign --sign-key /work/signing-key.pem "$APK_PATH"
+              apk verify --keys-dir /work/pubkeys "$APK_PATH"
+              echo "signed and verified: $APK_PATH"
+            '
+
+          cp "$f" signed/
+          ls -lh signed/
+
+      - name: Upload signed test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-test-apk
+          path: signed/*.apk
+          if-no-files-found: error
