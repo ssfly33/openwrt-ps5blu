@@ -12,29 +12,20 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.openwrt.version }}, ${{ matrix.openwrt.format }}, ${{ matrix.arch }})
+    name: Build (${{ matrix.openwrt.version }}, ${{ matrix.openwrt.format }}, universal)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        arch:
-          - aarch64_cortex-a53
-          - aarch64_cortex-a72
-          - aarch64_generic
-          - arm_cortex-a7
-          - arm_cortex-a7_neon-vfpv4
-          - arm_cortex-a9
-          - arm_cortex-a9_neon
-          - arm_cortex-a9_vfpv3-d16
-          - i386_pentium4
-          - x86_64
         openwrt:
           - version: "24.10.8"
             format: "ipk"
           - version: "25.12.2"
             format: "apk"
     env:
-      ARCH: ${{ matrix.arch }}-${{ matrix.openwrt.version }}
+      # The package is architecture-independent (PKGARCH:=all). The x86_64 SDK
+      # is only the build target; its output is ipk arch=all / apk arch=noarch.
+      ARCH: x86_64-${{ matrix.openwrt.version }}
       FEEDNAME: ps5blu
       PACKAGES: luci-app-ps5blu
       V: s
@@ -47,10 +38,8 @@ jobs:
       - name: Build package
         uses: openwrt/gh-action-sdk@main
 
-      - name: Collect and name package
+      - name: Collect universal package
         shell: bash
-        env:
-          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -65,12 +54,6 @@ jobs:
             exit 1
           fi
           cp -v "${packages[0]}" dist/
-          package=$(find dist -maxdepth 1 -type f -print -quit)
-          stem=${package%.*}
-          extension=${package##*.}
-          if [[ "$(basename "$stem")" != *_${TARGET_ARCH} ]]; then
-            mv -v "$package" "${stem}_${TARGET_ARCH}.${extension}"
-          fi
           ls -lh dist
           test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 1
 
@@ -114,7 +97,7 @@ jobs:
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: packages-${{ matrix.openwrt.version }}-${{ matrix.openwrt.format }}-${{ matrix.arch }}
+          name: packages-${{ matrix.openwrt.version }}-${{ matrix.openwrt.format }}
           path: dist/*
           if-no-files-found: error
 

@@ -6,6 +6,8 @@ PKG_RELEASE:=1
 PKG_URL:=https://github.com/ssfly33/openwrt-ps5blu
 PKG_LICENSE:=GPL-3.0-only
 PKG_MAINTAINER:=ssfly33 <ssfly33@users.noreply.github.com>
+# No compiled router-side binaries: ship as ipk arch=all / apk arch=noarch.
+PKGARCH:=all
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 
