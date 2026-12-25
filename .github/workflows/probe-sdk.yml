@@ -1,0 +1,18 @@
+name: Probe SDK image
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/openwrt/sdk:x86_64-25.12.2
+    steps:
+      - name: Probe host apk tool
+        run: |
+          set -eux
+          whoami
+          ls -ld /builder
+          find /builder/staging_dir/host/bin -maxdepth 1 -name 'apk*' -ls || true
+          /builder/staging_dir/host/bin/apk --version || true
