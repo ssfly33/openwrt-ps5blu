@@ -1,0 +1,13 @@
+{
+	"admin/services/ps5blu": {
+		"title": "PS5 破解",
+		"action": {
+			"type": "view",
+			"path": "ps5blu/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-ps5blu" ]
+		},
+		"order": 90
+	}
+}

@@ -1,0 +1,22 @@
+{
+	"luci-app-ps5blu": {
+		"description": "Grant access to the PS5 Blu-Point controller",
+		"read": {
+			"ubus": {
+				"luci.ps5blu": [ "status", "payloads", "firmwares", "interfaces", "pldmgr_update" ]
+			},
+			"uci": [ "ps5blu" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.ps5blu": [ "save", "start", "stop", "delete_payload", "payload_now" ]
+			},
+			"uci": [ "ps5blu" ],
+			"cgi-io": [ "upload" ],
+			"file": {
+				"/etc/ps5-blu-point/payloads/*": [ "write" ],
+				"/tmp/ps5blu/*": [ "write" ]
+			}
+		}
+	}
+}

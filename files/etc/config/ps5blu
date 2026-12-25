@@ -1,0 +1,13 @@
+
+config ps5blu 'main'
+	option enabled '0'
+	option iface 'br-lan'
+	option firmware '13.20'
+	option timeout '900'
+	option payload_wait '45'
+	option payload_delay '2'
+	option payload_start_delay '20'
+	option pause_odhcpd '1'
+	option standby '1'
+	option verbose '0'
+	list payloads 'pldmgr.elf'

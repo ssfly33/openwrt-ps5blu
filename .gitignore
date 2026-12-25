@@ -1,0 +1,12 @@
+.tmp/
+__pycache__/
+*.pyc
+*.pyo
+dist/
+bin/
+build_dir/
+staging_dir/
+*.apk
+*.ipk
+keys/*private*
+

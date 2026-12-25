@@ -1,0 +1,89 @@
+name: Build OpenWrt packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.openwrt }}, ${{ matrix.format }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - openwrt: "24.10.8"
+            arch: "x86_64-24.10.8"
+            format: "ipk"
+          - openwrt: "25.12.2"
+            arch: "x86_64-25.12.2"
+            format: "apk"
+    env:
+      ARCH: ${{ matrix.arch }}
+      FEEDNAME: ps5blu
+      PACKAGES: luci-app-ps5blu
+      V: s
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build package
+        uses: openwrt/gh-action-sdk@main
+        env:
+          PRIVATE_KEY: ${{ matrix.format == 'apk' && secrets.PS5BLU_APK_PRIVATE_KEY || '' }}
+
+      - name: Collect package artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find bin -type f \( -name '*.apk' -o -name '*.ipk' \) -exec cp -v {} dist/ \;
+          test -n "$(ls -A dist)"
+          ls -lh dist
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.openwrt }}-${{ matrix.format }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Add supporting files and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp keys/ps5blu-apk.pem release/
+          cp README.md LICENSE NOTICE.md release/
+          cd release
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
+          ls -lh
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true

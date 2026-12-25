@@ -1,0 +1,597 @@
+'use strict';
+
+import { cursor } from 'uci';
+import * as fs from 'fs';
+
+const CONFIG = 'ps5blu';
+const SECTION = 'main';
+const FIRMWARES_PATH = '/usr/libexec/ps5blu/firmwares.json';
+const PAYLOAD_DIR = '/etc/ps5-blu-point/payloads';
+const STATE_PATH = '/tmp/ps5blu/state.json';
+const PAYLOAD_NOW_PATH = '/tmp/ps5blu/payload_now';
+const LOG_PATH = '/tmp/ps5blu/run.log';
+const INIT_SCRIPT = '/etc/init.d/ps5blu';
+const LOG_TAIL = 32768;
+const PLDMGR_VERSION = '0.6.6';
+const PLDMGR_REPO_URL = 'https://github.com/itsPLK/ps5-payload-manager';
+const PLDMGR_UPDATE_CACHE = '/tmp/ps5blu-pldmgr-update.json';
+const PLDMGR_UPDATE_TTL = 21600;
+
+function read_json(path) {
+	const data = fs.readfile(path);
+
+	if (!data)
+		return null;
+
+	try {
+		return json(data);
+	} catch (e) {
+		return null;
+	}
+}
+
+function parse_version(value) {
+	const m = match(value ?? '', /^v?([0-9]+)\.([0-9]+)\.([0-9]+)$/);
+
+	if (type(m) != 'array' || length(m) < 4)
+		return null;
+
+	return [ m[1] * 1, m[2] * 1, m[3] * 1 ];
+}
+
+function format_version(version) {
+	return sprintf('%d.%d.%d', version[0], version[1], version[2]);
+}
+
+function version_is_newer(a, b) {
+	for (let i = 0; i < 3; i++) {
+		if (a[i] > b[i])
+			return true;
+		if (a[i] < b[i])
+			return false;
+	}
+
+	return false;
+}
+
+function is_true(value) {
+	return value === true || value === 1 || value === '1' ||
+		value === 'true' || value === 'yes' || value === 'on' ||
+		value === 'enabled';
+}
+
+function as_list(value) {
+	if (type(value) == 'array')
+		return value;
+
+	if (value == null || value == '')
+		return [];
+
+	let out = [];
+
+	for (let item in split(value, ' ')) {
+		const name = trim(item);
+
+		if (name != '')
+			push(out, name);
+	}
+
+	return out;
+}
+
+function valid_iface(name) {
+	return type(name) == 'string' && length(name) > 0 && length(name) <= 15 &&
+		match(name, /^[A-Za-z0-9_.:@-]+$/);
+}
+
+function valid_mac(value) {
+	return type(value) == 'string' &&
+		match(value, /^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$/);
+}
+
+function valid_ipv4(value) {
+	if (type(value) != 'string' || !match(value, /^([0-9]{1,3}\.){3}[0-9]{1,3}$/))
+		return false;
+
+	for (let part in split(value, '.')) {
+		if (length(part) > 1 && substr(part, 0, 1) == '0')
+			return false;
+
+		if (part * 1 > 255)
+			return false;
+	}
+
+	return true;
+}
+
+function valid_payload_name(name) {
+	return type(name) == 'string' &&
+		match(name, /^[A-Za-z0-9][A-Za-z0-9._-]*\.elf$/);
+}
+
+function valid_int_range(value, min, max) {
+	if (type(value) == 'number')
+		return value >= min && value <= max;
+
+	if (type(value) != 'string' || !match(value, /^[0-9]+$/))
+		return false;
+
+	const n = value * 1;
+
+	return n >= min && n <= max;
+}
+
+function has_linklocal(ifname) {
+	const data = fs.readfile('/proc/net/if_inet6');
+
+	if (!data)
+		return false;
+
+	for (let line in split(data, '\n')) {
+		const fields = [];
+
+		for (let token in split(line, ' ')) {
+			if (token != '')
+				push(fields, token);
+		}
+
+		if (length(fields) >= 6 && fields[5] == ifname &&
+		    substr(fields[0], 0, 4) == 'fe80')
+			return true;
+	}
+
+	return false;
+}
+
+function read_firmwares() {
+	const list = read_json(FIRMWARES_PATH);
+
+	return type(list) == 'array' ? list : [];
+}
+
+function load_config() {
+	const uci = cursor();
+
+	uci.load(CONFIG);
+
+	const sections = uci.get_all(CONFIG) || {};
+
+	return sections[SECTION] || {};
+}
+
+function list_ifaces() {
+	const names = fs.lsdir('/sys/class/net') || [];
+	const out = [];
+
+	for (let name in names) {
+		if (name != 'lo')
+			push(out, name);
+	}
+
+	return out;
+}
+
+function list_payload_files() {
+	const names = fs.lsdir(PAYLOAD_DIR) || [];
+	const out = [];
+
+	for (let name in names) {
+		if (!valid_payload_name(name))
+			continue;
+
+		const st = fs.stat(PAYLOAD_DIR + '/' + name);
+
+		if (st)
+			push(out, { name: name, size: st.size ?? 0 });
+	}
+
+	return out;
+}
+
+function daemon_running() {
+	const state = read_json(STATE_PATH);
+
+	if (!state || !state.pid)
+		return false;
+
+	const cmdline = fs.readfile('/proc/' + state.pid + '/cmdline');
+
+	if (!cmdline)
+		return false;
+
+	return index(cmdline, 'daemon.py') >= 0;
+}
+
+function tail_file(path, limit) {
+	const data = fs.readfile(path);
+
+	if (!data)
+		return '';
+
+	if (length(data) <= limit)
+		return data;
+
+	return substr(data, length(data) - limit);
+}
+
+function validate_config(values, require_target) {
+	const iface = trim(values.iface ?? 'br-lan');
+	const firmware = trim(values.firmware ?? '13.20');
+	const target_ip = trim(values.target_ip ?? '');
+	const target_mac = trim(values.target_mac ?? '');
+	const payloads = as_list(values.payloads);
+
+	if (!valid_iface(iface))
+		return '网络接口无效';
+
+	if (!fs.stat('/sys/class/net/' + iface))
+		return '网络接口不存在：' + iface;
+
+	if (!has_linklocal(iface))
+		return '接口 ' + iface + ' 没有 IPv6 链路本地地址，请先在该接口启用 IPv6';
+
+	const firmwares = read_firmwares();
+
+	if (length(firmwares) == 0)
+		return '无法读取固件列表';
+
+	if (index(firmwares, firmware) < 0)
+		return '不支持的 PS5 固件版本：' + firmware;
+
+	if ((require_target ?? true) && target_ip == '' && target_mac == '')
+		return '请填写目标 PS5 的 IP 或 MAC';
+
+	if (target_ip != '' && (!valid_ipv4(target_ip) || substr(target_ip, 0, 4) == '127.'))
+		return '目标 IP 无效';
+
+	if (target_mac != '' && !valid_mac(target_mac))
+		return '目标 MAC 无效';
+
+	if (!valid_int_range(values.timeout ?? '900', 30, 86400))
+		return '注入超时必须是 30–86400 之间的整数';
+
+	if (!valid_int_range(values.payload_wait ?? '45', 1, 600))
+		return 'elfldr 等待时间必须是 1–600 之间的整数';
+
+	if (!valid_int_range(values.payload_delay ?? '2', 0, 100))
+		return '负载间隔必须是 0–100 之间的整数';
+
+	if (!valid_int_range(values.payload_start_delay ?? '20', 0, 600))
+		return '负载启动前等待必须是 0–600 之间的整数';
+
+	for (let name in payloads) {
+		if (!valid_payload_name(name))
+			return '负载文件名无效：' + name;
+
+		if (!fs.stat(PAYLOAD_DIR + '/' + name))
+			return '负载文件不存在：' + name;
+	}
+
+	return null;
+}
+
+function save_config(request) {
+	const args = request.args ?? {};
+	const values = {
+		iface: trim(args.iface ?? 'br-lan'),
+		firmware: trim(args.firmware ?? '13.20'),
+		target_ip: trim(args.target_ip ?? ''),
+		target_mac: trim(args.target_mac ?? ''),
+		timeout: sprintf('%s', args.timeout ?? '900'),
+		payload_wait: sprintf('%s', args.payload_wait ?? '45'),
+		payload_delay: sprintf('%s', args.payload_delay ?? '2'),
+		payload_start_delay: sprintf('%s', args.payload_start_delay ?? '20'),
+		pause_odhcpd: is_true(args.pause_odhcpd) ? '1' : '0',
+		standby: is_true(args.standby ?? '1') ? '1' : '0',
+		verbose: is_true(args.verbose) ? '1' : '0',
+		payloads: as_list(args.payloads)
+	};
+
+	if (daemon_running())
+		return { ok: false, error: '注入运行中，请先停止后再保存' };
+
+	const error = validate_config(values, false);
+
+	if (error)
+		return { ok: false, error: error };
+
+	const uci = cursor();
+
+	uci.load(CONFIG);
+
+	const sections = uci.get_all(CONFIG) || {};
+	const existing = sections[SECTION] || {};
+
+	if (!sections[SECTION])
+		return { ok: false, error: 'UCI 配置节缺失：' + CONFIG + '.' + SECTION };
+
+	uci.set(CONFIG, SECTION, 'iface', values.iface);
+	uci.set(CONFIG, SECTION, 'firmware', values.firmware);
+	uci.set(CONFIG, SECTION, 'target_ip', values.target_ip);
+	uci.set(CONFIG, SECTION, 'target_mac', values.target_mac);
+	uci.set(CONFIG, SECTION, 'timeout', values.timeout);
+	uci.set(CONFIG, SECTION, 'payload_wait', values.payload_wait);
+	uci.set(CONFIG, SECTION, 'payload_delay', values.payload_delay);
+	uci.set(CONFIG, SECTION, 'payload_start_delay', values.payload_start_delay);
+	uci.set(CONFIG, SECTION, 'pause_odhcpd', values.pause_odhcpd);
+	uci.set(CONFIG, SECTION, 'standby', values.standby);
+	uci.set(CONFIG, SECTION, 'verbose', values.verbose);
+	uci.set(CONFIG, SECTION, 'enabled', '0');
+
+	if (length(values.payloads) > 0)
+		uci.set(CONFIG, SECTION, 'payloads', values.payloads);
+	else if (existing.payloads != null)
+		uci.delete(CONFIG, SECTION, 'payloads');
+
+	const committed = uci.commit(CONFIG);
+
+	if (!committed)
+		return { ok: false, error: '写入 UCI 配置失败' };
+
+	return { ok: true };
+}
+
+function run_command(command) {
+	const process = fs.popen(command + ' 2>&1');
+	let output = '';
+	let code = -1;
+
+	if (process) {
+		output = process.read('all') ?? '';
+		code = process.close() ?? 0;
+	}
+
+	return { code: code, output: trim(output) };
+}
+
+function status() {
+	const values = load_config();
+
+	return {
+		ok: true,
+		running: daemon_running(),
+		enabled: is_true(values.enabled),
+		state: read_json(STATE_PATH),
+		log: tail_file(LOG_PATH, LOG_TAIL)
+	};
+}
+
+function start() {
+	const uci = cursor();
+
+	uci.load(CONFIG);
+
+	const sections = uci.get_all(CONFIG) || {};
+	const values = sections[SECTION] || {};
+
+	if (daemon_running())
+		return { ok: true, already: true };
+
+	const error = validate_config(values, true);
+
+	if (error)
+		return { ok: false, error: error };
+
+	if (fs.stat(STATE_PATH))
+		fs.unlink(STATE_PATH);
+
+	uci.set(CONFIG, SECTION, 'enabled', '1');
+	uci.commit(CONFIG);
+
+	const result = run_command(INIT_SCRIPT + ' start');
+
+	if (result.code != 0) {
+		const uci2 = cursor();
+
+		uci2.load(CONFIG);
+		uci2.set(CONFIG, SECTION, 'enabled', '0');
+		uci2.commit(CONFIG);
+
+		return {
+			ok: false,
+			error: '启动服务失败' + (result.output != '' ? '：' + result.output : ''),
+
+			output: result.output
+		};
+	}
+
+	return { ok: true, already: false };
+}
+
+function wait_for_daemon_exit() {
+	for (let i = 0; i < 25; i++) {
+		if (!daemon_running())
+			return;
+		sleep(200);
+	}
+}
+
+function stop() {
+	const uci = cursor();
+
+	uci.load(CONFIG);
+	uci.set(CONFIG, SECTION, 'enabled', '0');
+	uci.commit(CONFIG);
+
+	const result = run_command(INIT_SCRIPT + ' stop');
+
+	wait_for_daemon_exit();
+
+	return {
+		ok: true,
+		running: daemon_running(),
+		output: result.output
+	};
+}
+
+function payloads() {
+	const values = load_config();
+
+	return {
+		ok: true,
+		dir: PAYLOAD_DIR,
+		files: list_payload_files(),
+		configured: as_list(values.payloads)
+	};
+}
+
+function firmwares() {
+	return { ok: true, firmwares: read_firmwares() };
+}
+
+function interfaces() {
+	return { ok: true, interfaces: list_ifaces() };
+}
+
+function delete_payload(request) {
+	const name = request.args?.name;
+
+	if (!valid_payload_name(name))
+		return { ok: false, error: '负载文件名无效' };
+
+	if (daemon_running())
+		return { ok: false, error: '请先停止注入，再删除负载' };
+
+	const path = PAYLOAD_DIR + '/' + name;
+
+	if (fs.stat(path))
+		fs.unlink(path);
+
+	const uci = cursor();
+
+	uci.load(CONFIG);
+
+	const sections = uci.get_all(CONFIG) || {};
+	const values = sections[SECTION] || {};
+	const remaining = [];
+
+	for (let item in as_list(values.payloads)) {
+		if (item != name)
+			push(remaining, item);
+	}
+
+	if (length(remaining) == 0)
+		uci.delete(CONFIG, SECTION, 'payloads');
+	else
+		uci.set(CONFIG, SECTION, 'payloads', remaining);
+
+	uci.commit(CONFIG);
+
+	return { ok: true, configured: remaining };
+}
+
+function payload_now() {
+	if (!daemon_running())
+		return { ok: false, error: '注入未运行' };
+
+	const state = read_json(STATE_PATH) ?? {};
+
+	if (state.phase != 'payload_wait')
+		return { ok: false, error: '当前不在等待发送负载的阶段' };
+
+	try {
+		fs.writefile(PAYLOAD_NOW_PATH, '1\n');
+	} catch (e) {
+		return { ok: false, error: '无法创建触发文件：' + e };
+	}
+
+	return { ok: true };
+}
+
+function pldmgr_update(request) {
+	const args = request.args ?? {};
+	const force = is_true(args.force);
+	const current = parse_version(PLDMGR_VERSION);
+
+	if (!force) {
+		const cached = read_json(PLDMGR_UPDATE_CACHE);
+
+		if (cached && cached.ok && cached.checked_at &&
+		    (time() - cached.checked_at) < PLDMGR_UPDATE_TTL)
+			return cached;
+	}
+
+	const command =
+		"curl --max-time 15 --silent --show-error --location --output /dev/null " +
+		"--write-out '%{url_effective}' '" + PLDMGR_REPO_URL + "/releases/latest'";
+	const result = run_command(command);
+	const m = match(result.output ?? '', /\/releases\/tag\/(v?[0-9]+\.[0-9]+\.[0-9]+)/);
+
+	if (result.code != 0 || type(m) != 'array' || length(m) < 2 || !parse_version(m[1]))
+		return {
+			ok: false,
+			current: PLDMGR_VERSION,
+			repo: PLDMGR_REPO_URL,
+			error: '无法检查 pldmgr 更新，请确认路由器可以访问 GitHub。'
+		};
+
+	const latest = parse_version(m[1]);
+	const latest_version = format_version(latest);
+	const reply = {
+		ok: true,
+		current: PLDMGR_VERSION,
+		latest: latest_version,
+		update_available: version_is_newer(latest, current),
+		url: PLDMGR_REPO_URL + '/releases/tag/v' + latest_version,
+		repo: PLDMGR_REPO_URL,
+		checked_at: time()
+	};
+
+	try {
+		fs.writefile(PLDMGR_UPDATE_CACHE, sprintf('%J', reply));
+	} catch (e) {
+	}
+
+	return reply;
+}
+
+const methods = {
+	status: {
+		call: status
+	},
+	save: {
+		args: {
+			iface: 'br-lan',
+			firmware: '13.20',
+			target_ip: '',
+			target_mac: '',
+			timeout: '900',
+			payload_wait: '45',
+			payload_delay: '2',
+			payload_start_delay: '20',
+			pause_odhcpd: '1',
+			standby: '1',
+			verbose: '0',
+			payloads: []
+		},
+		call: save_config
+	},
+	start: {
+		call: start
+	},
+	stop: {
+		call: stop
+	},
+	payloads: {
+		call: payloads
+	},
+	firmwares: {
+		call: firmwares
+	},
+	interfaces: {
+		call: interfaces
+	},
+	delete_payload: {
+		args: { name: 'name' },
+		call: delete_payload
+	},
+	payload_now: {
+		call: payload_now
+	},
+	pldmgr_update: {
+		args: { force: '0' },
+		call: pldmgr_update
+	}
+};
+
+return { 'luci.ps5blu': methods };
