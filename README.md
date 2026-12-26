@@ -4,6 +4,11 @@
 
 > 仅用于你拥有的设备与受信任的局域网。上游漏洞利用本身有导致 PS5 崩溃或重启的风险。
 
+## 1.3.1 更新
+
+- 同步上游 `ps5-blu-point` 的 GOT leak 修复（`87255d2`）：扩展漏洞包长度以覆盖 `BUF+0x710` 的 FreeChunk 向后合并读取，修复在“正在探测 KASLR”阶段反复 GOT leak 失败的问题。
+- 修正 PS5 2.00–2.50 的 `timer_mgr`、`session_head`、`build_request` 偏移。
+
 ## 1.3.0 更新
 
 - 新增 Payload Manager 更新检测：页面通过路由器上的 `curl` 查询 GitHub 最新 Release（结果缓存 6 小时），显示内置版本、最新版本，并提供“检查更新”和发布页链接。
@@ -124,8 +129,8 @@ rm -f /tmp/luci-indexcache*
 
 GitHub Releases 提供 OpenWrt 24.10.8（`ipk` / opkg）和 25.12.2（`apk` / apk）两组通用包，无需按路由器架构选择：
 
-- `luci-app-ps5blu_1.3.0-r1_all.ipk`：OpenWrt 24.10.8（opkg）。在 LuCI → 系统 → 软件包 → 上传软件包中直接上传，或执行 `opkg install /tmp/ps5blu.ipk`。
-- `luci-app-ps5blu-1.3.0-r1.apk`：OpenWrt 25.12.2（apk）。该版本自带的“上传软件包”不会给 `apk add` 传 `--allow-untrusted`，所以需要先让路由器信任本项目的 APK 公钥（只需一次）：
+- `luci-app-ps5blu_1.3.1-r1_all.ipk`：OpenWrt 24.10.8（opkg）。在 LuCI → 系统 → 软件包 → 上传软件包中直接上传，或执行 `opkg install /tmp/ps5blu.ipk`。
+- `luci-app-ps5blu-1.3.1-r1.apk`：OpenWrt 25.12.2（apk）。该版本自带的“上传软件包”不会给 `apk add` 传 `--allow-untrusted`，所以需要先让路由器信任本项目的 APK 公钥（只需一次）：
 
   ```sh
   mkdir -p /etc/apk/keys
@@ -136,7 +141,7 @@ GitHub Releases 提供 OpenWrt 24.10.8（`ipk` / opkg）和 25.12.2（`apk` / ap
   如果路由器暂时没有 `curl`，可用 `uclient-fetch -O /etc/apk/keys/ps5blu-apk.pem <上面的 URL>`。导入后即可在 LuCI 中上传对应的 `.apk` 安装；也可以在路由器上执行：
 
   ```sh
-  apk add /tmp/luci-app-ps5blu-1.3.0-r1.apk
+  apk add /tmp/luci-app-ps5blu-1.3.1-r1.apk
   ```
 
   公钥文件也随 Release 一起提供；未导入公钥时，自带安装器会报 `UNTRUSTED signature`。
