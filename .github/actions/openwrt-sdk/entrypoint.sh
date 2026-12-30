@@ -11,8 +11,9 @@ endgroup() {
 }
 
 group "SDK setup"
-# The sdk image saves bandwidth by downloading the SDK at run time.
-if [ -f setup.sh ]; then
+# The sdk image already has the SDK unpacked (RUN_SETUP=1). Only download it
+# when a bare image is used instead.
+if [ ! -d scripts ] && [ -f setup.sh ]; then
   bash setup.sh
 fi
 endgroup
@@ -35,7 +36,9 @@ cat feeds.conf
 endgroup
 
 group "feeds update"
-./scripts/feeds update -a
+# We only need package metadata from the base packages and LuCI feeds, plus
+# our own source-link feed. Avoid cloning routing/telephony/video/etc.
+./scripts/feeds update packages luci "$FEEDNAME"
 endgroup
 
 group "make defconfig"
