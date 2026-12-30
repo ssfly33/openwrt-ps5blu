@@ -1,0 +1,34 @@
+name: Build with the OpenWrt SDK
+description: Run luci-app-ps5blu's OpenWrt SDK build against downloads.openwrt.org
+runs:
+  using: composite
+  steps:
+    - name: Make workspace writable by the SDK build user
+      shell: bash
+      run: sudo chown -R 1000:1000 "$GITHUB_WORKSPACE"
+
+    - name: Run OpenWrt SDK
+      shell: bash
+      env:
+        # The sdk:* images default FILE_HOST to mirror-03.infra.openwrt.org,
+        # which currently returns HTTP 401. Use the official downloads host.
+        FILE_HOST: https://downloads.openwrt.org
+        UPSTREAM_URL: https://downloads.openwrt.org
+      run: |
+        set -euo pipefail
+        docker run --rm \
+          --env FEEDNAME \
+          --env PACKAGES \
+          --env V \
+          --env FILE_HOST \
+          --env UPSTREAM_URL \
+          -v "$GITHUB_WORKSPACE:/feed" \
+          -v "$GITHUB_WORKSPACE:/artifacts" \
+          -v "$GITHUB_WORKSPACE/.github/actions/openwrt-sdk/entrypoint.sh:/tmp/entrypoint.sh:ro" \
+          "ghcr.io/openwrt/sdk:${ARCH}" \
+          /bin/bash /tmp/entrypoint.sh
+
+    - name: Restore workspace ownership
+      if: always()
+      shell: bash
+      run: sudo chown -R --reference="$GITHUB_WORKSPACE/.." "$GITHUB_WORKSPACE"

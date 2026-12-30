@@ -36,7 +36,7 @@ jobs:
           fetch-depth: 0
 
       - name: Build package
-        uses: openwrt/gh-action-sdk@main
+        uses: ./.github/actions/openwrt-sdk
 
       - name: Collect universal package
         shell: bash
