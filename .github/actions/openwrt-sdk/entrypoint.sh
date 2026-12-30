@@ -42,6 +42,16 @@ group "feeds update"
 ./scripts/feeds update base packages luci "$FEEDNAME"
 endgroup
 
+# OpenWrt's python3 package builds both host and target CPython with
+# --enable-optimizations (PGO), which runs the full stdlib test suite as part
+# of the build and dominates this workflow's runtime. Python is only a
+# runtime dependency here, so build it without PGO/LTO.
+if [ -f feeds/packages/lang/python/python3/Makefile ]; then
+  echo "Disabling CPython PGO/LTO for faster dependency builds"
+  sed -i '/--enable-optimizations/d; /--with-lto/d' \
+    feeds/packages/lang/python/python3/Makefile
+fi
+
 group "make defconfig"
 make defconfig
 endgroup
