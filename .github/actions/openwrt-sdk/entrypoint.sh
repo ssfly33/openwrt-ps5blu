@@ -36,9 +36,10 @@ cat feeds.conf
 endgroup
 
 group "feeds update"
-# We only need package metadata from the base packages and LuCI feeds, plus
-# our own source-link feed. Avoid cloning routing/telephony/video/etc.
-./scripts/feeds update packages luci "$FEEDNAME"
+# We only need package metadata from the base, packages and LuCI feeds, plus
+# our own source-link feed. The base feed is required for liblua/libucode
+# (lucihttp's build dependencies); avoid cloning routing/telephony/video/etc.
+./scripts/feeds update base packages luci "$FEEDNAME"
 endgroup
 
 group "make defconfig"
