@@ -767,7 +767,6 @@ def exploit_command(cfg, target):
         EXPLOIT_PATH,
         "--iface", cfg["iface"],
         "--firmware", cfg["firmware"],
-        "--target-ip", target["ip"],
         "--target-mac", target["mac"],
         "--transport", "raw",
         "--ra-profile", "auto",
