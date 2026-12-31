@@ -22,12 +22,12 @@ ELF loader protocol (ps5-payload-dev/elfldr)
 Source      : https://github.com/ps5-payload-dev/elfldr
 License     : See the upstream project for its license terms.
 
-Payload Manager (pldmgr) v0.6.6 (itsPLK/ps5-payload-manager)
+Payload Manager (pldmgr) v0.6.7 (itsPLK/ps5-payload-manager)
 ------------------------------------------------------------
 Source      : https://github.com/itsPLK/ps5-payload-manager
-Release     : https://github.com/itsPLK/ps5-payload-manager/releases/tag/v0.6.6
+Release     : https://github.com/itsPLK/ps5-payload-manager/releases/tag/v0.6.7
 License     : GNU General Public License v3.0 (see pldmgr-LICENSE)
-Corresponding source: pldmgr-v0.6.6-source.tar.gz (in this directory)
+Corresponding source: pldmgr-v0.6.7-source.tar.gz (in this directory)
 
 This package bundles the unmodified Payload Manager ELF as
 /etc/ps5-blu-point/payloads/pldmgr.elf.

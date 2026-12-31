@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-ps5blu
-PKG_VERSION:=1.4.5
+PKG_VERSION:=1.4.6
 PKG_RELEASE:=1
 PKG_URL:=https://github.com/ssfly33/openwrt-ps5blu
 PKG_LICENSE:=GPL-3.0-only
@@ -13,7 +13,7 @@ include $(INCLUDE_DIR)/package.mk
 
 # pldmgr.elf is a prebuilt PS5 payload. OpenWrt's packaging step runs RSTRIP
 # over the staged files by default, which silently strips this ELF. Keep the
-# bundled binary byte-for-byte identical to the official v0.6.6 release.
+# bundled binary byte-for-byte identical to the official v0.6.7 release.
 STRIP:=:
 RSTRIP:=:
 
@@ -93,7 +93,7 @@ define Package/luci-app-ps5blu/install
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/usr/share/licenses/luci-app-ps5blu/NOTICE $(1)/usr/share/licenses/luci-app-ps5blu/NOTICE
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/LICENSE $(1)/usr/share/licenses/luci-app-ps5blu/LICENSE
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/usr/share/licenses/luci-app-ps5blu/pldmgr-LICENSE $(1)/usr/share/licenses/luci-app-ps5blu/pldmgr-LICENSE
-	$(INSTALL_DATA) $(PKG_BUILD_DIR)/usr/share/licenses/luci-app-ps5blu/pldmgr-v0.6.6-source.tar.gz $(1)/usr/share/licenses/luci-app-ps5blu/pldmgr-v0.6.6-source.tar.gz
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/usr/share/licenses/luci-app-ps5blu/pldmgr-v0.6.7-source.tar.gz $(1)/usr/share/licenses/luci-app-ps5blu/pldmgr-v0.6.7-source.tar.gz
 endef
 
 define Package/luci-app-ps5blu/postinst

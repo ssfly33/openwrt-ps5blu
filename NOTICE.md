@@ -20,10 +20,10 @@ with code and payloads from the following upstream projects.
 - The bundled plugin only speaks the documented ELF loader protocol on TCP
   port 9021. See the upstream project for license terms.
 
-## Payload Manager (itsPLK/ps5-payload-manager) v0.6.6
+## Payload Manager (itsPLK/ps5-payload-manager) v0.6.7
 
 - Source: https://github.com/itsPLK/ps5-payload-manager
-- Release: https://github.com/itsPLK/ps5-payload-manager/releases/tag/v0.6.6
+- Release: https://github.com/itsPLK/ps5-payload-manager/releases/tag/v0.6.7
 - License: GPL-3.0. The unmodified `pldmgr.elf` is bundled at
   `luci-app-ps5blu/files/etc/ps5-blu-point/payloads/pldmgr.elf`. The license text and the
   corresponding source archive are installed under

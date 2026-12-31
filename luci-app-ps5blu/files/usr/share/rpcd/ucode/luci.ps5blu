@@ -10,13 +10,14 @@ const PAYLOAD_DIR = '/etc/ps5-blu-point/payloads';
 const STATE_PATH = '/tmp/ps5blu/state.json';
 const PAYLOAD_NOW_PATH = '/tmp/ps5blu/payload_now';
 const LOG_PATH = '/tmp/ps5blu/run.log';
+const COLD_BOOT_MARKER_PATH = '/tmp/ps5blu/needs_cold_boot.json';
 const INIT_SCRIPT = '/etc/init.d/ps5blu';
 const LOG_TAIL = 32768;
-const PLDMGR_VERSION = '0.6.6';
+const PLDMGR_VERSION = '0.6.7';
 const PLDMGR_REPO_URL = 'https://github.com/itsPLK/ps5-payload-manager';
 const PLDMGR_UPDATE_CACHE = '/tmp/ps5blu-pldmgr-update.json';
 const PLDMGR_UPDATE_TTL = 21600;
-const PLUGIN_VERSION_FALLBACK = '1.4.5';
+const PLUGIN_VERSION_FALLBACK = '1.4.6';
 const PLUGIN_VERSION_PATH = '/usr/libexec/ps5blu/version';
 const PLUGIN_REPO_URL = 'https://github.com/ssfly33/openwrt-ps5blu';
 const PLUGIN_UPDATE_CACHE = '/tmp/ps5blu-plugin-update.json';
@@ -386,6 +387,7 @@ function status() {
 		running: daemon_running(),
 		enabled: is_true(values.enabled),
 		state: read_json(STATE_PATH),
+		cold_boot: read_json(COLD_BOOT_MARKER_PATH),
 		log: tail_file(LOG_PATH, LOG_TAIL)
 	};
 }
@@ -754,6 +756,55 @@ function upstream_update(request) {
 	};
 }
 
+function cold_boot_ack() {
+	const had_marker = fs.stat(COLD_BOOT_MARKER_PATH) != null;
+
+	if (had_marker)
+		fs.unlink(COLD_BOOT_MARKER_PATH);
+
+	return { ok: true, had_marker: had_marker };
+}
+
+function preflight() {
+	const result = run_command('python3 -B /usr/libexec/ps5blu/daemon.py --preflight');
+	let data = null;
+
+	try {
+		data = json(result.output);
+	} catch (e) {
+		data = null;
+	}
+
+	if (type(data) != 'object' || type(data.checks) != 'array')
+		return {
+			ok: false,
+			error: '预检脚本执行失败' + (result.output != '' ? '：' + substr(result.output, 0, 300) : ''),
+			output: result.output
+		};
+
+	return data;
+}
+
+function diagnostics() {
+	const result = run_command('python3 -B /usr/libexec/ps5blu/daemon.py --diagnostics');
+	let data = null;
+
+	try {
+		data = json(result.output);
+	} catch (e) {
+		data = null;
+	}
+
+	if (type(data) != 'object')
+		return {
+			ok: false,
+			error: '诊断脚本执行失败' + (result.output != '' ? '：' + substr(result.output, 0, 300) : ''),
+			output: result.output
+		};
+
+	return data;
+}
+
 const methods = {
 	status: {
 		call: status
@@ -809,6 +860,15 @@ const methods = {
 	plugin_update: {
 		args: { force: '0' },
 		call: plugin_update
+	},
+	cold_boot_ack: {
+		call: cold_boot_ack
+	},
+	preflight: {
+		call: preflight
+	},
+	diagnostics: {
+		call: diagnostics
 	}
 };
 

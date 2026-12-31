@@ -15,7 +15,7 @@ const PLUGIN_RELEASES_URL = PROJECT_URL + '/releases';
 const PS5BLU_URL = 'https://github.com/Gl0ttis/ps5-blu-point';
 const ELFLDR_URL = 'https://github.com/ps5-payload-dev/elfldr';
 const PLDMGR_URL = 'https://github.com/itsPLK/ps5-payload-manager';
-const PLDMGR_VERSION = '0.6.6';
+const PLDMGR_VERSION = '0.6.7';
 
 const callStatus = rpc.declare({
 	object: 'luci.ps5blu',
@@ -84,6 +84,24 @@ const callPluginUpdate = rpc.declare({
 	object: 'luci.ps5blu',
 	method: 'plugin_update',
 	params: ['force'],
+	reject: true
+});
+
+const callColdBootAck = rpc.declare({
+	object: 'luci.ps5blu',
+	method: 'cold_boot_ack',
+	reject: true
+});
+
+const callPreflight = rpc.declare({
+	object: 'luci.ps5blu',
+	method: 'preflight',
+	reject: true
+});
+
+const callDiagnostics = rpc.declare({
+	object: 'luci.ps5blu',
+	method: 'diagnostics',
 	reject: true
 });
 
@@ -324,6 +342,14 @@ return view.extend({
 		let payloadStartDelayInput = null;
 		let payloadMinTotalInput = null;
 		let payloadNowButton = null;
+		let coldBootButton = null;
+		let coldBootBusy = false;
+		let preflightButton = null;
+		let preflightResultEl = null;
+		let preflightBusy = false;
+		let diagnosticsButton = null;
+		let diagnosticsResultEl = null;
+		let diagnosticsBusy = false;
 		let pldmgrUpdateText = null;
 		let pldmgrUpdateButton = null;
 		let pldmgrUpdateLink = null;
@@ -557,6 +583,7 @@ return view.extend({
 			status = status || {};
 			running = !!status.running;
 			enabled = !!status.enabled;
+			const coldBoot = status.cold_boot || null;
 
 			if (logEl) {
 				const log = status.log || '';
@@ -608,6 +635,9 @@ return view.extend({
 				} else if (phase === 'preparing') {
 					label = '运行中 · 准备';
 					color = '#2563eb';
+				} else if (phase === 'needs_cold_boot') {
+					label = '等待冷启动';
+					color = '#c62828';
 				} else if (phase === 'starting') {
 					label = '启动中';
 					color = '#2563eb';
@@ -680,6 +710,13 @@ return view.extend({
 			const waitingPayloads = running && state && state.phase === 'payload_wait';
 			payloadNowButton.style.display = waitingPayloads ? '' : 'none';
 			payloadNowButton.disabled = operationBusy;
+
+			const needsColdBoot = !!(coldBoot ||
+				(state && (state.needs_cold_boot || state.phase === 'needs_cold_boot')));
+			if (coldBootButton) {
+				coldBootButton.style.display = needsColdBoot ? '' : 'none';
+				coldBootButton.disabled = coldBootBusy || operationBusy;
+			}
 
 			updateControls();
 		}
@@ -805,6 +842,114 @@ return view.extend({
 			});
 		}
 
+		function onColdBootAck() {
+			if (coldBootBusy || operationBusy)
+				return;
+
+			coldBootBusy = true;
+			updateControls();
+
+			callColdBootAck().then(function(result) {
+				if (!result || !result.ok)
+					throw new Error(result && result.error ? result.error : '操作失败');
+
+				notify(result.had_marker
+					? '已确认 PS5 重启，冷启动要求已清除。'
+					: '没有待处理的冷启动要求。', 'info');
+
+				return callStatus().then(function(status) {
+					applyStatus(status);
+				});
+			}).catch(function(err) {
+				notify('清除冷启动要求失败：' + errorMessage(err), 'error');
+			}).then(function() {
+				coldBootBusy = false;
+				updateControls();
+			});
+		}
+
+		function onPreflight() {
+			if (preflightBusy)
+				return;
+
+			preflightBusy = true;
+			preflightButton.disabled = true;
+			preflightResultEl.style.display = '';
+			preflightResultEl.textContent = '正在执行预检（不会启动注入）…';
+
+			callPreflight().then(function(result) {
+				if (!result || typeof result !== 'object')
+					throw new Error('预检返回无效结果');
+
+				if (result.ok === false && result.error) {
+					preflightResultEl.textContent = '预检失败：' + result.error;
+					return;
+				}
+
+				const checks = Array.isArray(result.checks) ? result.checks : [];
+				const lines = [];
+
+				lines.push(result.ok
+					? '预检通过（仅检查，未执行注入）'
+					: '预检发现问题（仅检查，未执行注入）');
+
+				checks.forEach(function(item) {
+					lines.push(
+						(item.ok ? '✓ ' : '✗ ') + item.name +
+						(item.detail ? '：' + item.detail : '') +
+						(item.hint ? '（' + item.hint + '）' : '')
+					);
+				});
+
+				preflightResultEl.textContent = lines.join('\n');
+			}).catch(function(err) {
+				preflightResultEl.textContent = '预检失败：' + errorMessage(err);
+			}).then(function() {
+				preflightBusy = false;
+				preflightButton.disabled = false;
+			});
+		}
+
+		function onDiagnostics() {
+			if (diagnosticsBusy)
+				return;
+
+			diagnosticsBusy = true;
+			diagnosticsButton.disabled = true;
+			diagnosticsResultEl.style.display = '';
+			diagnosticsResultEl.textContent = '正在生成诊断包…';
+
+			callDiagnostics().then(function(result) {
+				if (!result || !result.ok)
+					throw new Error(result && result.error ? result.error : '生成诊断包失败');
+
+				const lines = [];
+				lines.push('诊断包已生成（' + Math.round((result.size || 0) / 1024) +
+					' KB，已脱敏 MAC 地址）');
+				if (result.url)
+					lines.push('下载地址：' + window.location.origin + result.url);
+				else if (result.file)
+					lines.push('文件位置：' + result.file);
+				lines.push('');
+				lines.push(result.preview || '');
+				diagnosticsResultEl.textContent = lines.join('\n');
+
+				if (result.url) {
+					diagnosticsResultEl.appendChild(E('a', {
+						href: result.url,
+						target: '_blank',
+						rel: 'noopener',
+						style: 'display:inline-block;margin-top:4px'
+					}, '打开诊断包'));
+				}
+			}).catch(function(err) {
+				diagnosticsResultEl.textContent = '生成诊断包失败：' + errorMessage(err);
+			}).then(function() {
+				diagnosticsBusy = false;
+				diagnosticsButton.disabled = false;
+			});
+		}
+
 		function refreshPldmgrUpdate(force) {
 			if (pldmgrUpdateBusy)
 				return Promise.resolve();
@@ -875,11 +1020,11 @@ return view.extend({
 
 				if (upstreamUpdateText) {
 					if (result.update_available) {
-						upstreamUpdateText.textContent = '发现上游新提交 ' + shortCommit(latest.commit) +
-							'（内置 ' + currentLabel + '）';
+						upstreamUpdateText.textContent = '上游 main 有新提交 ' + shortCommit(latest.commit) +
+							'（当前已验证快照 ' + currentLabel + '，升级需等插件新版本）';
 						upstreamUpdateText.style.color = '#b45309';
 					} else {
-						upstreamUpdateText.textContent = '已是最新（内置 ' + currentLabel + '）';
+						upstreamUpdateText.textContent = '已验证快照与上游 main 一致（' + currentLabel + '）';
 						upstreamUpdateText.style.color = '#2e7d32';
 					}
 
@@ -1110,6 +1255,13 @@ return view.extend({
 			style: 'display:none;margin-top:8px',
 			click: onPayloadNow
 		}, '立即发送负载');
+		coldBootButton = E('button', {
+			type: 'button',
+			id: 'ps5blu-cold-boot-button',
+			class: 'btn cbi-button cbi-button-action',
+			style: 'display:none;margin-top:8px',
+			click: onColdBootAck
+		}, '已重启 PS5（清除冷启动要求）');
 
 		const ifaceNames = interfaces.slice();
 		if (ifaceNames.indexOf(config.iface) < 0)
@@ -1347,6 +1499,29 @@ return view.extend({
 				'background:rgba(0,0,0,0.04);padding:8px;border-radius:4px;margin:0;font-size:90%'
 		}, '');
 
+		preflightButton = E('button', {
+			type: 'button',
+			id: 'ps5blu-preflight-button',
+			class: 'btn cbi-button cbi-button-action',
+			click: onPreflight
+		}, '预检（不注入）');
+		preflightResultEl = E('pre', {
+			id: 'ps5blu-preflight-result',
+			style: 'display:none;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word;' +
+				'background:rgba(0,0,0,0.04);padding:8px;border-radius:4px;margin:6px 0 0;font-size:90%'
+		}, '');
+		diagnosticsButton = E('button', {
+			type: 'button',
+			id: 'ps5blu-diagnostics-button',
+			class: 'btn cbi-button cbi-button-action',
+			click: onDiagnostics
+		}, '一键诊断包');
+		diagnosticsResultEl = E('pre', {
+			id: 'ps5blu-diagnostics-result',
+			style: 'display:none;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word;' +
+				'background:rgba(0,0,0,0.04);padding:8px;border-radius:4px;margin:6px 0 0;font-size:90%'
+		}, '');
+
 		const switchField = E('div', {}, [
 			E('label', {
 				style: 'display:inline-flex;align-items:center;gap:6px;cursor:pointer'
@@ -1363,6 +1538,7 @@ return view.extend({
 			statusTarget,
 			statusDetail,
 			payloadNowButton,
+			coldBootButton,
 			statusPayloadResults,
 			statusAutoDisable,
 			enabledWarning,
@@ -1420,7 +1596,7 @@ return view.extend({
 
 		const payloadSection = E('div', { class: 'cbi-section' }, [
 			E('h3', {}, '负载管理'),
-			E('div', { class: 'cbi-value-description' }, '勾选的 ELF 会在破解成功后，按列表从上到下的顺序发送到 PS5 的 elfldr（TCP 9021）。本包已内置 pldmgr.elf 并默认勾选；1.4.2 起内置的是官方 v0.6.6 原版未压缩文件。Payload Manager 启动后会按其自启动设置自动执行。其他 ELF 按需勾选，新上传的文件会追加到列表末尾。'),
+			E('div', { class: 'cbi-value-description' }, '勾选的 ELF 会在破解成功后，按列表从上到下的顺序发送到 PS5 的 elfldr（TCP 9021）。本包已内置 pldmgr.elf 并默认勾选；1.4.2 起内置的是官方 v0.6.7 原版未压缩文件。Payload Manager 启动后会按其自启动设置自动执行。其他 ELF 按需勾选，新上传的文件会追加到列表末尾。'),
 			E('div', {
 				style: 'display:flex;align-items:center;gap:8px;margin:8px 0'
 			}, [
@@ -1487,6 +1663,20 @@ return view.extend({
 			logEl
 		]);
 
+		const diagnosticsSection = E('div', { class: 'cbi-section' }, [
+			E('h3', {}, '诊断与预检'),
+			E('div', { class: 'cbi-value-description' },
+				'预检只检查运行环境与配置，不会启动注入；一键诊断包会把版本、配置、接口、邻居表、防火墙、odhcpd、目标端口和日志打包为 /www 下的文本文件（MAC 地址已脱敏），便于反馈问题。'),
+			E('div', {
+				style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px'
+			}, [
+				preflightButton,
+				diagnosticsButton
+			]),
+			preflightResultEl,
+			diagnosticsResultEl
+		]);
+
 		const root = E('div', { class: 'cbi-map' }, [
 			E('h2', {}, 'PS5 Blu-Point'),
 			E('div', { class: 'cbi-map-descr' }, '通过 DHCPv6 注入 PS5 Blu-Point，支持端口待机监控，并在越狱成功后自动发送 ELF 负载；内置插件、上游 exploit 与 pldmgr 更新检测。'),
@@ -1496,6 +1686,7 @@ return view.extend({
 			pluginUpdateSection,
 			upstreamUpdateSection,
 			pldmgrUpdateSection,
+			diagnosticsSection,
 			logSection,
 			E('div', {
 				class: 'cbi-value-description',

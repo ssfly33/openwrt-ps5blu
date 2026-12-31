@@ -57,6 +57,22 @@ STANDBY_FAILURE_COOLDOWN = 15.0
 STANDBY_SUCCESS_COOLDOWN = 15.0
 PORT_PROBE_TIMEOUT = 0.8
 WAIT_TARGET_LOG_INTERVAL = 60.0
+# Failure handling: early failures (Solicit/ASLR/GOT leak) may be retried a
+# couple of times quickly; once the Relapse kernel stage has been reached a
+# failure is treated as "needs a cold boot" and no further injection is
+# attempted until the PS5 has been power-cycled (or the user confirms it).
+STANDBY_EARLY_RETRY_LIMIT = 2
+STANDBY_EARLY_RETRY_COOLDOWN = 5.0
+COLD_BOOT_MARKER_PATH = os.path.join(STATE_DIR, "needs_cold_boot.json")
+LATE_STAGE_MARKERS = (
+    "sending rop overwrite",
+    "kernel_base",
+    "tcp pivot",
+    "relapse bootstrap",
+    "mega shellcode",
+    "relapse: done",
+    "kernel exploit",
+)
 
 PAYLOAD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.elf$")
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
@@ -182,6 +198,8 @@ def initialize_state():
         "ended": 0,
         "pid": os.getpid(),
         "auto_disable_failed": False,
+        "needs_cold_boot": False,
+        "failure_stage": "",
     }
     with _state_lock:
         _write_state_locked()
@@ -236,6 +254,118 @@ def stop_signal(_signum, _frame):
 
 
 # ---------------------------------------------------------------------------
+# Cold-boot requirement after a failed kernel-stage (Relapse) injection
+# ---------------------------------------------------------------------------
+
+def read_cold_boot_marker():
+    """Return the cold-boot requirement record, or None when none is pending."""
+    try:
+        with open(COLD_BOOT_MARKER_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else {}
+
+
+def write_cold_boot_marker(stage, reason, target=None):
+    record = {
+        "since": int(time.time()),
+        "stage": stage,
+        "reason": (reason or "").strip()[:300],
+        "target_ip": (target or {}).get("ip", ""),
+        "target_mac": (target or {}).get("mac", ""),
+    }
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp_path = COLD_BOOT_MARKER_PATH + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(record, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, COLD_BOOT_MARKER_PATH)
+    except OSError as exc:
+        log.warning("写入冷启动标记失败：%s", exc)
+    update_state(needs_cold_boot=True, failure_stage=stage)
+    return record
+
+
+def clear_cold_boot_marker():
+    try:
+        os.unlink(COLD_BOOT_MARKER_PATH)
+    except OSError:
+        pass
+    update_state(needs_cold_boot=False)
+
+
+def cold_boot_message(marker=None):
+    marker = marker if isinstance(marker, dict) else {}
+    stage = marker.get("stage") or ""
+    reason = (marker.get("reason") or "").strip()
+    if stage == "relapse":
+        text = (
+            "内核阶段（Relapse）注入失败，已停止注入；请完全重启 PS5（冷启动）"
+            "后自动恢复，或点击“已重启”按钮后继续。"
+        )
+    else:
+        text = (
+            "多次注入失败，已停止注入；请重启 PS5 后自动恢复，"
+            "或点击“已重启”按钮后继续。"
+        )
+    if reason:
+        text += "（%s）" % reason[:200]
+    return text
+
+
+def cold_boot_gate(cfg):
+    """One-shot mode: block until a pending cold-boot requirement is satisfied.
+
+    A failure in the kernel stage (Relapse) can leave the PS5 in a state where
+    another attempt during the same boot is likely to fail again, so the daemon
+    waits for the PS5 to go offline (reboot) and come back, or for the user to
+    confirm the reboot from LuCI (which removes the marker file).
+    """
+    marker = read_cold_boot_marker()
+    if marker is None:
+        return True
+    log.info("存在未完成的冷启动要求（stage=%s），等待 PS5 冷启动或用户确认",
+             marker.get("stage") or "?")
+    update_state(
+        phase="needs_cold_boot",
+        message=cold_boot_message(marker),
+        needs_cold_boot=True,
+    )
+    seen_offline = False
+    while not STOP.is_set():
+        marker = read_cold_boot_marker()
+        if marker is None:
+            log.info("冷启动要求已由用户确认，继续")
+            clear_cold_boot_marker()
+            return True
+        try:
+            target, _unused = resolve_target(cfg)
+        except TargetError:
+            target = None
+        online = bool(target is not None and ping_host(target["ip"]))
+        if not online:
+            if not seen_offline:
+                log.info("PS5 已离线，等待重新上线以确认冷启动")
+            seen_offline = True
+            update_state_if_changed(
+                message="%s（PS5 当前离线）" % cold_boot_message(marker)
+            )
+        elif seen_offline:
+            log.info("检测到 PS5 已离线并重新上线，冷启动完成，清除冷启动要求")
+            clear_cold_boot_marker()
+            return True
+        else:
+            update_state_if_changed(
+                message="%s（等待 PS5 完全重启：离线后重新上线）"
+                % cold_boot_message(marker)
+            )
+        interruptible_sleep(2.0)
+    return False
+
+
+# ---------------------------------------------------------------------------
 # UCI helpers
 # ---------------------------------------------------------------------------
 
@@ -264,13 +394,71 @@ def ubus_call(method, payload):
         return None
 
 
-def load_config():
-    raw = ubus_call("get", {"config": CONFIG_NAME})
-    if not isinstance(raw, dict) or not isinstance(raw.get("values"), dict):
+UCI_MAIN_KEYS = (
+    "iface", "firmware", "target_ip", "target_mac", "timeout",
+    "payload_wait", "payload_delay", "payload_start_delay",
+    "payload_min_total", "pause_odhcpd", "standby", "verbose", "payloads",
+)
+
+
+def uci_cli_config():
+    """Read ps5blu.main.* through the uci CLI (no ubus/ubusd dependency)."""
+    uci = shutil.which("uci") or "/sbin/uci"
+    if not uci or not os.path.exists(uci):
+        return None
+    values = {}
+    for key in UCI_MAIN_KEYS:
+        try:
+            proc = subprocess.run(
+                [uci, "-q", "get", "%s.main.%s" % (CONFIG_NAME, key)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0:
+            continue
+        text = proc.stdout.decode("utf-8", "replace").strip()
+        if not text:
+            continue
+        values[key] = text.split() if key == "payloads" else text
+    return values or None
+
+
+def load_config(prefer_cli=False):
+    """Read the ps5blu UCI config.
+
+    The daemon normally asks ubus (``ubus call uci get``), which is the
+    authoritative view.  When daemon.py is started from inside an rpcd ucode
+    handler (``--preflight`` / ``--diagnostics``), rpcd itself serves the uci
+    ubus object and cannot answer a nested call, so those modes read the same
+    values through the ``uci`` CLI instead.
+    """
+    main = None
+    if prefer_cli:
+        main = uci_cli_config()
+        if main is not None:
+            return _build_config(main)
+    try:
+        raw = ubus_call("get", {"config": CONFIG_NAME})
+    except ConfigError:
+        raw = None
+    if isinstance(raw, dict) and isinstance(raw.get("values"), dict):
+        candidate = raw["values"].get("main")
+        if isinstance(candidate, dict):
+            main = candidate
+    if main is None:
+        main = uci_cli_config()
+    if main is None:
         raise ConfigError("无法读取 UCI 配置 ps5blu")
-    main = raw["values"].get("main")
     if not isinstance(main, dict):
         raise ConfigError("UCI 配置 ps5blu 缺少 main 段")
+    return _build_config(main)
+
+
+def _build_config(main):
 
     def text(name, default=""):
         value = main.get(name, default)
@@ -850,6 +1038,8 @@ def run_exploit(proc, timeout_seconds):
         "error": None,
         "last_line": "",
         "exploit_elapsed": None,
+        "reached_relapse": False,
+        "failure_stage": "",
     }
 
     def reader():
@@ -863,6 +1053,9 @@ def run_exploit(proc, timeout_seconds):
                 match = EXPLOIT_TIME_RE.search(line)
                 if match:
                     result["exploit_elapsed"] = float(match.group(1))
+                low = line.strip().lower()
+                if any(marker in low for marker in LATE_STAGE_MARKERS):
+                    result["reached_relapse"] = True
                 stage = milestone_message(line)
                 if stage:
                     update_state(message=stage)
@@ -895,6 +1088,12 @@ def run_exploit(proc, timeout_seconds):
     result["success"] = (
         rc == 0 and not result["timed_out"] and not result["stopped"]
     )
+    if result["success"] or result["stopped"]:
+        result["failure_stage"] = ""
+    else:
+        result["failure_stage"] = (
+            "relapse" if result["reached_relapse"] else "early"
+        )
     if result["timed_out"]:
         result["error"] = "注入超时（%d 秒）" % timeout_seconds
     elif result["stopped"]:
@@ -933,6 +1132,7 @@ def inject(cfg, target, auto_disable=True):
         "last_line": "",
         "exploit_elapsed": None,
         "auto_disable_failed": False,
+        "failure_stage": "",
     }
     proc = None
     paused = False
@@ -1218,6 +1418,10 @@ def run_standby(cfg):
     )
     next_inject = 0.0
     last_visible = None
+    early_failures = 0
+    cold_boot_pending = False
+    seen_offline = False
+    cold_boot_offline_logged = False
 
     def show(phase, message, **fields):
         nonlocal last_visible
@@ -1233,6 +1437,57 @@ def run_standby(cfg):
     show("waiting_target", "待机监控：等待目标 PS5 上线...")
 
     while not STOP.is_set():
+        # Cold-boot gate: after a kernel-stage (Relapse) failure, or after
+        # repeated early failures, do not inject again until the PS5 has been
+        # power-cycled (offline -> online) or the user confirmed the reboot
+        # from LuCI (which removes the marker file).
+        marker = read_cold_boot_marker()
+        if marker is not None:
+            cold_boot_pending = True
+            try:
+                probe_target, _unused = resolve_target(cfg)
+            except TargetError:
+                probe_target = None
+            online = bool(
+                probe_target is not None and ping_host(probe_target["ip"])
+            )
+            if not online:
+                seen_offline = True
+                if not cold_boot_offline_logged:
+                    log.info("待机监控：PS5 已离线，等待重新上线以确认冷启动")
+                    cold_boot_offline_logged = True
+                show(
+                    "needs_cold_boot",
+                    "待机监控：%s（PS5 当前离线）" % cold_boot_message(marker),
+                    needs_cold_boot=True,
+                )
+                interruptible_sleep(2.0)
+                continue
+            if not seen_offline:
+                show(
+                    "needs_cold_boot",
+                    "待机监控：%s（等待 PS5 完全重启：离线后重新上线）"
+                    % cold_boot_message(marker),
+                    needs_cold_boot=True,
+                )
+                interruptible_sleep(2.0)
+                continue
+            log.info("待机监控：PS5 已离线并重新上线，冷启动完成，清除冷启动要求")
+            clear_cold_boot_marker()
+            cold_boot_pending = False
+            seen_offline = False
+            cold_boot_offline_logged = False
+            early_failures = 0
+            next_inject = 0.0
+        elif cold_boot_pending:
+            log.info("待机监控：冷启动要求已由用户确认，继续监控")
+            update_state_if_changed(needs_cold_boot=False, failure_stage="")
+            cold_boot_pending = False
+            seen_offline = False
+            cold_boot_offline_logged = False
+            early_failures = 0
+            next_inject = 0.0
+
         try:
             target, _unused = resolve_target(cfg)
         except TargetError as exc:
@@ -1310,16 +1565,62 @@ def run_standby(cfg):
 
         if not result["success"]:
             message = result.get("error") or "注入失败（退出码 %s）" % result.get("rc")
-            log.error("待机监控：注入失败：%s", message)
-            show(
-                "cooldown", "注入失败，稍后重试：%s" % message,
-                exploit_rc=result.get("rc"),
+            stage = result.get("failure_stage") or "early"
+            if stage == "relapse":
+                marker = write_cold_boot_marker("relapse", message, target)
+                log.error("待机监控：注入失败（内核阶段 Relapse）：%s", message)
+                show(
+                    "needs_cold_boot",
+                    "注入失败（内核阶段），已停止注入；%s"
+                    % cold_boot_message(marker),
+                    exploit_rc=result.get("rc"),
+                    failure_stage=stage,
+                )
+                seen_offline = False
+                cold_boot_offline_logged = False
+                cold_boot_pending = True
+                interruptible_sleep(1.0)
+                continue
+            early_failures += 1
+            if early_failures >= STANDBY_EARLY_RETRY_LIMIT:
+                marker = write_cold_boot_marker(
+                    "early",
+                    "早期阶段连续 %d 次注入失败：%s" % (early_failures, message),
+                    target,
+                )
+                log.error(
+                    "待机监控：注入连续失败 %d 次，停止自动重试：%s",
+                    early_failures, message,
+                )
+                show(
+                    "needs_cold_boot",
+                    "注入连续失败 %d 次，已停止注入；%s"
+                    % (early_failures, cold_boot_message(marker)),
+                    exploit_rc=result.get("rc"),
+                    failure_stage=stage,
+                )
+                seen_offline = False
+                cold_boot_offline_logged = False
+                cold_boot_pending = True
+                interruptible_sleep(1.0)
+                continue
+            log.error(
+                "待机监控：注入失败（早期阶段，第 %d/%d 次）：%s",
+                early_failures, STANDBY_EARLY_RETRY_LIMIT, message,
             )
-            next_inject = time.monotonic() + STANDBY_FAILURE_COOLDOWN
+            show(
+                "cooldown",
+                "注入失败（早期阶段，第 %d/%d 次），稍后重试：%s"
+                % (early_failures, STANDBY_EARLY_RETRY_LIMIT, message),
+                exploit_rc=result.get("rc"),
+                failure_stage=stage,
+            )
+            next_inject = time.monotonic() + STANDBY_EARLY_RETRY_COOLDOWN
             interruptible_sleep(1.0)
             continue
 
         log.info("待机监控：注入成功")
+        early_failures = 0
         if STOP.is_set():
             finalize(
                 "stopped", "stopped",
@@ -1352,11 +1653,13 @@ def run_standby(cfg):
             show(
                 "standby", message,
                 exploit_rc=0, payloads=payload_results,
+                needs_cold_boot=False, failure_stage="",
             )
         else:
             show(
                 "standby", "破解成功；未配置自启动负载。返回待机监控。",
                 exploit_rc=0, payloads=[],
+                needs_cold_boot=False, failure_stage="",
             )
 
         next_inject = time.monotonic() + STANDBY_SUCCESS_COOLDOWN
@@ -1393,6 +1696,11 @@ def run_daemon(cfg):
 
     if cfg["standby"]:
         return run_standby(cfg)
+
+    if not cold_boot_gate(cfg):
+        finalize("stopped", "stopped", "已手动停止（等待冷启动阶段）。")
+        log.info("等待冷启动阶段收到停止信号")
+        return 0
 
     update_state(phase="waiting_target", message="等待目标 PS5 上线...")
     try:
@@ -1437,12 +1745,17 @@ def run_daemon(cfg):
 
     if not result["success"]:
         message = result.get("error") or "注入失败（退出码 %s）" % result.get("rc")
+        stage = result.get("failure_stage") or "early"
+        if stage == "relapse":
+            marker = write_cold_boot_marker("relapse", message, target)
+            message += "；" + cold_boot_message(marker)
         if auto_disable_failed:
             message += "；警告：自动关闭 UCI enabled 失败，请手动关闭"
         finalize(
             "failed", "failed", message,
             exploit_rc=result.get("rc"),
             auto_disable_failed=auto_disable_failed,
+            failure_stage=stage,
         )
         log.error("注入失败：%s", message)
         return 1
@@ -1468,6 +1781,7 @@ def run_daemon(cfg):
             exploit_rc=0,
             payloads=[],
             auto_disable_failed=auto_disable_failed,
+            needs_cold_boot=False, failure_stage="",
         )
         log.info("破解成功，未配置负载")
         return 0
@@ -1493,12 +1807,319 @@ def run_daemon(cfg):
         exploit_rc=0,
         payloads=payload_results,
         auto_disable_failed=auto_disable_failed,
+        needs_cold_boot=False, failure_stage="",
     )
     log.info("负载阶段结束：status=%s", status)
     return 0 if status == "success" else 1
 
 
+# ---------------------------------------------------------------------------
+# Preflight check and diagnostic bundle (never performs an injection)
+# ---------------------------------------------------------------------------
+
+def _preflight_add(checks, name, ok, detail="", hint=""):
+    checks.append({
+        "name": name,
+        "ok": bool(ok),
+        "detail": detail,
+        "hint": hint,
+    })
+
+
+def _daemon_pid_alive(pid_path):
+    try:
+        with open(pid_path, "r", encoding="ascii") as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def _read_text(path, limit=200000):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return ""
+
+
+def _run_capture(command, timeout=10):
+    try:
+        proc = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "(执行失败：%s)" % exc
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def run_preflight():
+    """Check router-side prerequisites without starting an injection."""
+    checks = []
+    now = int(time.time())
+
+    error = raw_socket_permission_error()
+    _preflight_add(
+        checks, "raw socket (CAP_NET_RAW)", error is None,
+        error or "可用",
+        "" if error is None else "需要以 root 运行；受限环境请授予 NET_RAW",
+    )
+
+    cfg = None
+    try:
+        cfg = load_config(prefer_cli=True)
+        validate_config(cfg)
+        _preflight_add(
+            checks, "UCI 配置", True,
+            "iface=%s firmware=%s target_ip=%s target_mac=%s standby=%s"
+            % (cfg["iface"], cfg["firmware"], cfg["target_ip"] or "(自动)",
+               cfg["target_mac"] or "(自动)", "yes" if cfg["standby"] else "no"),
+        )
+    except ConfigError as exc:
+        _preflight_add(checks, "UCI 配置", False, str(exc), "在页面上修正配置后再试")
+
+    if cfg is not None:
+        link_local = link_local_address(cfg["iface"])
+        _preflight_add(
+            checks, "接口 %s IPv6 link-local" % cfg["iface"], bool(link_local),
+            link_local or "未找到 link-local 地址",
+            "" if link_local else "确认接口存在且 IPv6 已启用",
+        )
+        for tool in ("ubus", "uci", "ping", "curl"):
+            path = shutil.which(tool)
+            _preflight_add(
+                checks, "依赖 %s" % tool, bool(path), path or "未找到",
+                "" if path else "安装缺失的依赖",
+            )
+        odhcpd_running = service_running("odhcpd")
+        conflict = odhcpd_running and not cfg["pause_odhcpd"]
+        _preflight_add(
+            checks, "odhcpd 冲突", not conflict,
+            "odhcpd %s，pause_odhcpd=%s"
+            % ("运行中" if odhcpd_running else "未运行",
+               "1" if cfg["pause_odhcpd"] else "0"),
+            "建议开启“注入时暂停 odhcpd”，否则 RA/DHCPv6 会互相竞争"
+            if conflict else "",
+        )
+        missing = [
+            name for name in cfg["payloads"]
+            if not os.path.isfile(os.path.join(PAYLOAD_DIR, name))
+        ]
+        _preflight_add(
+            checks, "自启动负载", not missing,
+            ("缺失：%s" % ", ".join(missing)) if missing
+            else (", ".join(cfg["payloads"]) or "(无)"),
+            "重新上传缺失的负载文件" if missing else "",
+        )
+        try:
+            target, _unused = resolve_target(cfg)
+        except TargetError as exc:
+            target = None
+            _preflight_add(
+                checks, "目标解析", False, str(exc),
+                "检查目标 IP/MAC 是否一致",
+            )
+        else:
+            if target is None:
+                _preflight_add(
+                    checks, "目标解析", False,
+                    "ARP/租约中未找到目标 %s / %s"
+                    % (cfg["target_ip"] or "(自动)", cfg["target_mac"] or "(自动)"),
+                    "确认 PS5 已开机并与路由器在同一二层网络",
+                )
+            else:
+                _preflight_add(
+                    checks, "目标解析", True,
+                    "IP %s / MAC %s" % (target["ip"], target["mac"]),
+                )
+                online = ping_host(target["ip"])
+                _preflight_add(
+                    checks, "目标可达 (ping)", online,
+                    "在线" if online else "ping 无响应",
+                )
+                pldmgr_open, elfldr_open = probe_standby_ports(target["ip"])
+                busy = pldmgr_open or elfldr_open
+                _preflight_add(
+                    checks, "PS5 端口 %d/%d" % (PLDMGR_PORT, ELFLOADER_PORT),
+                    True,
+                    "pldmgr=%s elfldr=%s%s"
+                    % ("开放" if pldmgr_open else "关闭",
+                       "开放" if elfldr_open else "关闭",
+                       "（PS5 已越狱，待机模式下会暂停注入）" if busy else ""),
+                )
+        marker = read_cold_boot_marker()
+        _preflight_add(
+            checks, "冷启动要求", marker is None,
+            cold_boot_message(marker) if marker is not None else "无",
+            "重启 PS5，或点击页面上的“已重启”按钮"
+            if marker is not None else "",
+        )
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            probe = os.path.join(STATE_DIR, ".preflight")
+            with open(probe, "w", encoding="ascii") as f:
+                f.write("ok\n")
+            os.unlink(probe)
+            _preflight_add(checks, "状态目录 %s" % STATE_DIR, True, "可写")
+        except OSError as exc:
+            _preflight_add(checks, "状态目录 %s" % STATE_DIR, False, str(exc))
+
+    other_pid = _daemon_pid_alive("/tmp/ps5blu-test/pid")
+    if other_pid:
+        _preflight_add(
+            checks, "测试版守护进程", False,
+            "ps5blu-test 正在运行 (pid %d)" % other_pid,
+            "先关闭测试版开关，再开启正式版",
+        )
+    else:
+        _preflight_add(checks, "测试版守护进程", True, "未运行")
+
+    return {
+        "ok": all(item["ok"] for item in checks),
+        "checks": checks,
+        "timestamp": now,
+        "plugin_version": _read_text(os.path.join(BASE_DIR, "version")).strip(),
+    }
+
+
+def _sanitize_macs(text):
+    def _mask(match):
+        parts = match.group(0).replace("-", ":").split(":")
+        return ":".join(parts[:3] + ["xx", "xx", "xx"])
+    return re.sub(r"(?i)\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\b", _mask, text)
+
+
+def run_diagnostics():
+    """Write a sanitized diagnostic bundle to /www and return its URL."""
+    ts = int(time.time())
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ts))
+    lines = []
+
+    def section(title, body=""):
+        lines.append("")
+        lines.append("===== %s =====" % title)
+        if body:
+            lines.append(str(body).rstrip())
+
+    version = _read_text(os.path.join(BASE_DIR, "version")).strip()
+    upstream_raw = _read_text(os.path.join(BASE_DIR, "upstream.json"))
+    try:
+        upstream = json.loads(upstream_raw) if upstream_raw else {}
+    except ValueError:
+        upstream = {}
+    pid = _daemon_pid_alive(PID_PATH)
+
+    section("生成时间", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)))
+    section("插件版本", version or "(未知)")
+    section(
+        "内置上游快照",
+        "%s @ %s (%s)"
+        % (upstream.get("repo", "?"), upstream.get("commit", "?"),
+           upstream.get("tag") or "no tag"),
+    )
+    section("内核", _run_capture(["uname", "-a"]))
+    section("系统版本", _read_text("/etc/openwrt_release").strip())
+    section("守护进程", ("运行中 (pid %d)" % pid) if pid else "未运行")
+    section("状态文件", _read_text(STATE_PATH).strip() or "(无)")
+    section("冷启动标记", _read_text(COLD_BOOT_MARKER_PATH).strip() or "(无)")
+    section("UCI 配置 ps5blu", _run_capture(["uci", "show", "ps5blu"]))
+
+    try:
+        cfg = load_config(prefer_cli=True)
+    except ConfigError as exc:
+        cfg = None
+        section("UCI 配置解析", "失败：%s" % exc)
+    if cfg is not None:
+        iface = cfg["iface"]
+        section(
+            "接口 %s IPv6 地址" % iface,
+            _run_capture(["ip", "-6", "addr", "show", "dev", iface])
+            or _read_text("/proc/net/if_inet6").strip(),
+        )
+        section(
+            "邻居表",
+            _run_capture(["ip", "neigh", "show"])
+            or _read_text("/proc/net/arp").strip(),
+        )
+        section("接口链路", _run_capture(["ip", "link", "show", "dev", iface]))
+        odhcpd_pid = _run_capture(["pidof", "odhcpd"])
+        section("odhcpd", ("运行中 (pid %s)" % odhcpd_pid) if odhcpd_pid else "未运行")
+        section("防火墙 nftables", _run_capture(["nft", "list", "ruleset"])[:6000])
+        section("防火墙 uci", _run_capture(["uci", "show", "firewall"])[:4000])
+        try:
+            target, _unused = resolve_target(cfg)
+        except TargetError as exc:
+            target = None
+            section("目标解析", "失败：%s" % exc)
+        if target:
+            section("目标解析", "IP %s / MAC %s" % (target["ip"], target["mac"]))
+            section("目标 ping", "在线" if ping_host(target["ip"]) else "无响应")
+            pldmgr_open, elfldr_open = probe_standby_ports(target["ip"])
+            section(
+                "目标端口",
+                "pldmgr=%d %s, elfldr=%d %s"
+                % (PLDMGR_PORT, "开放" if pldmgr_open else "关闭",
+                   ELFLOADER_PORT, "开放" if elfldr_open else "关闭"),
+            )
+        elif target is None:
+            section("目标解析", "未找到目标")
+        section("日志（最后 32KB）", _read_text(LOG_PATH)[-32768:])
+
+    text = _sanitize_macs("\n".join(lines) + "\n")
+    filename = "ps5blu-diag-%s.txt" % stamp
+    written = None
+    for path in (os.path.join("/www", filename),
+                 os.path.join(STATE_DIR, filename)):
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            written = path
+            break
+        except OSError:
+            continue
+    if written is None:
+        return {"ok": False, "error": "无法写入诊断文件"}
+    if written.startswith("/www/"):
+        try:
+            names = sorted(
+                name for name in os.listdir("/www")
+                if name.startswith("ps5blu-diag-") and name.endswith(".txt")
+            )
+            for name in names[:-2]:
+                try:
+                    os.unlink(os.path.join("/www", name))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    url = ("/" + filename) if written.startswith("/www/") else ""
+    return {
+        "ok": True,
+        "file": written,
+        "url": url,
+        "size": len(text.encode("utf-8")),
+        "sections": [line for line in lines if line.startswith("=====")],
+        "preview": text[:1500],
+    }
+
+
 def main():
+    if "--preflight" in sys.argv[1:]:
+        logging.getLogger().addHandler(logging.NullHandler())
+        os.makedirs(STATE_DIR, exist_ok=True)
+        print(json.dumps(run_preflight(), ensure_ascii=False, indent=2))
+        return 0
+    if "--diagnostics" in sys.argv[1:]:
+        logging.getLogger().addHandler(logging.NullHandler())
+        os.makedirs(STATE_DIR, exist_ok=True)
+        print(json.dumps(run_diagnostics(), ensure_ascii=False, indent=2))
+        return 0
     os.makedirs(STATE_DIR, exist_ok=True)
     setup_logging()
     signal.signal(signal.SIGTERM, stop_signal)
