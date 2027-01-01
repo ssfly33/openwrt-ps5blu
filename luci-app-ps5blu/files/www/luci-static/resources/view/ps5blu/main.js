@@ -1576,7 +1576,7 @@ return view.extend({
 			style: 'display:inline-flex;align-items:center;gap:6px;cursor:pointer'
 		}, [
 			ddpGateInput,
-			E('span', {}, '用 DDP 探测待机状态（PS5 开启“保持网络连接”时需要）')
+			E('span', {}, '开启（仅 PS5 开启“保持网络连接”时需要）')
 		]);
 
 		const verboseField = E('label', {
@@ -1589,6 +1589,7 @@ return view.extend({
 		const statusSection = E('div', { class: 'cbi-section' }, [
 			E('h3', {}, '运行状态'),
 			row('启用注入', switchField, null),
+			row('DDP 待机检测', ddpGateField, '默认关闭。开启后用 DDP（UDP 9302）只读探测待机状态：待机（620 Server Standby）或未就绪时暂停注入，从待机唤醒后先等约 10 秒让系统就绪并复查端口，再决定是否注入。仅 PS5 开启“保持网络连接”时需要开启（PS5 设置中同时开启“允许从网络开启 PS5”）；未开启保持网络连接时待机即离线，保持关闭即可（只按端口和 ping 判断，注入最快）。'),
 			row('当前状态', statusField, null)
 		]);
 
@@ -1605,8 +1606,7 @@ return view.extend({
 			row('elfldr 等待（秒）', payloadWaitInput, '范围 1–600，默认 45。等待第一个 ELF 端口就绪。'),
 			row('负载间隔（秒）', payloadDelayInput, '范围 0–100，默认 2。相邻负载之间的等待。'),
 			row('IPv6 服务', pauseOdhcpdField, '开启后，注入期间会暂停 odhcpd 并在结束后自动恢复。若局域网仍在使用 IPv6，请注意该短暂影响。'),
-			row('待机监控', standbyField, '开启后持续检测目标 PS5 的 pldmgr（TCP 8084）和 elfldr（TCP 9021）：任一端口在线时只监控、不注入；端口都关闭且 PS5 在线时才注入。若开启了下方“DDP 待机检测”，注入前还会用 PS5 设备发现协议（DDP，UDP 9302）探测状态：PS5 处于待机（620 Server Standby）时暂停注入，开机后才注入。开启 DDP 待机检测时，从待机唤醒后会先等待约 10 秒让系统就绪并复查端口（端口恢复在线或 DDP 回到待机时继续监控），之后再决定是否注入；这段等待计入“最短累计启动时间”，不会与注入后的负载等待叠加。要让待机识别可靠，请在 PS5 设置中同时开启“保持网络连接”和“允许从网络开启 PS5”（两者不等价：保持网络可单独开启用于待机下载/更新，而网络唤醒需要两者都开启）。关闭后保持一次注入完成即自动关闭的行为。'),
-			row('DDP 待机检测', ddpGateField, '开启后，待机监控会用 PS5 设备发现协议（DDP，UDP 9302）的只读 SRCH 探测 PS5 是否处于待机：回复 620 Server Standby 或未就绪时暂停注入，从待机唤醒后再等待约 10 秒让系统就绪并复查端口，避免在 PS5 启动过程中反复重试 ASLR。仅当 PS5 开启了“保持网络连接”（待机时仍留在网络上）时需要开启；未开启保持网络连接的 PS5 待机时会直接离线，关闭本项即遵循旧行为（只按端口/ping 判断），注入更快。'),
+			row('待机监控', standbyField, '开启后持续检测目标 PS5 的 pldmgr（TCP 8084）和 elfldr（TCP 9021）：任一端口在线时只监控、不注入；端口都关闭且 PS5 在线时才注入。关闭后一次注入完成即自动关闭。'),
 			row('详细日志', verboseField, null),
 			row('保存', E('div', {}, [
 				saveButton,
