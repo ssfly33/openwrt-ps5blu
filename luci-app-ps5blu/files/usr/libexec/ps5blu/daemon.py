@@ -61,8 +61,9 @@ PORT_PROBE_TIMEOUT = 0.8
 # made the exploit retry ASLR for ~66s and could freeze the console, and a
 # resumed console may bring pldmgr/elfldr back a few seconds after wake.  After
 # a standby -> awake transition wait this long, re-checking ports and DDP every
-# WAKE_SETTLE_POLL seconds, before injecting.
-WAKE_SETTLE_SECONDS = 25.0
+# WAKE_SETTLE_POLL seconds, before injecting.  The wait also counts toward
+# payload_min_total, so the post-exploit payload wait is not added on top.
+WAKE_SETTLE_SECONDS = 10.0
 WAKE_SETTLE_POLL = 2.0
 WAIT_TARGET_LOG_INTERVAL = 60.0
 # PS5 device-discovery protocol (DDP, UDP 9302).  A console in rest mode with
@@ -425,7 +426,8 @@ def ubus_call(method, payload):
 UCI_MAIN_KEYS = (
     "iface", "firmware", "target_ip", "target_mac", "timeout",
     "payload_wait", "payload_delay", "payload_start_delay",
-    "payload_min_total", "pause_odhcpd", "standby", "verbose", "payloads",
+    "payload_min_total", "pause_odhcpd", "standby", "ddp_gate",
+    "verbose", "payloads",
 )
 
 
@@ -538,6 +540,7 @@ def _build_config(main):
         "payload_min_total": integer("payload_min_total", 15, 0, 600),
         "pause_odhcpd": boolean("pause_odhcpd", True),
         "standby": boolean("standby", True),
+        "ddp_gate": boolean("ddp_gate", False),
         "verbose": boolean("verbose", False),
         "payloads": payloads,
     }
@@ -1406,17 +1409,24 @@ def send_payloads(cfg, target, keep_armed=False):
     return results, "partial", "部分负载未发送。" + suffix
 
 
-def compute_payload_wait_seconds(cfg, exploit_elapsed=None):
-    """Return the post-exploit wait, honoring the minimum total startup time."""
+def compute_payload_wait_seconds(cfg, exploit_elapsed=None, pre_elapsed=0.0):
+    """Return the post-exploit wait, honoring the minimum total startup time.
+
+    pre_elapsed is time the console was already given before this injection
+    (the rest-mode wake settle window).  It counts toward payload_min_total so
+    the settle wait and the payload wait are not added on top of each other.
+    """
     configured = max(0.0, float(cfg.get("payload_start_delay", 0) or 0))
     minimum_total = max(0.0, float(cfg.get("payload_min_total", 0) or 0))
     if minimum_total <= 0:
         return configured
-    elapsed = max(0.0, float(exploit_elapsed or 0.0))
+    elapsed = max(0.0, float(exploit_elapsed or 0.0)) + max(
+        0.0, float(pre_elapsed or 0.0)
+    )
     return max(configured, minimum_total - elapsed)
 
 
-def wait_before_payloads(cfg, exploit_elapsed=None):
+def wait_before_payloads(cfg, exploit_elapsed=None, pre_elapsed=0.0):
     """Give the PS5 user time to log in before an ELF can start its autoload.
 
     PLDMGR starts its autoload sequence as soon as it is launched.  On a cold
@@ -1425,7 +1435,7 @@ def wait_before_payloads(cfg, exploit_elapsed=None):
     early.  Wait a configurable amount of time; the LuCI page can trigger the
     wait to end immediately.  Returns False when the service was stopped.
     """
-    delay = compute_payload_wait_seconds(cfg, exploit_elapsed)
+    delay = compute_payload_wait_seconds(cfg, exploit_elapsed, pre_elapsed)
     if delay <= 0:
         return True
 
@@ -1440,6 +1450,8 @@ def wait_before_payloads(cfg, exploit_elapsed=None):
         timing = "破解耗时未知"
     else:
         timing = "本次破解耗时 %.1f 秒" % exploit_elapsed
+    if pre_elapsed and pre_elapsed > 0:
+        timing += " + 待机唤醒等待 %.0f 秒" % pre_elapsed
     log.info(
         "负载启动前等待 %.1f 秒（%s；最短累计启动时间 %.0f 秒），"
         "请先登录 PS5；也可在 LuCI 点击“立即发送负载”",
@@ -1502,6 +1514,7 @@ def run_standby(cfg):
     cold_boot_offline_logged = False
     standby_seen = False
     wake_settle_until = 0.0
+    wake_settle_elapsed = 0.0
 
     def show(phase, message, **fields):
         nonlocal last_visible
@@ -1583,6 +1596,7 @@ def run_standby(cfg):
         if target is None:
             show("waiting_target", "待机监控：等待目标 PS5 上线...")
             wake_settle_until = 0.0
+            wake_settle_elapsed = 0.0
             try:
                 target = wait_for_target(cfg)
             except StopRequested:
@@ -1615,26 +1629,34 @@ def run_standby(cfg):
             )
             show("standby", "待机监控：%s 在线，暂停注入" % port_text)
             wake_settle_until = 0.0
+            wake_settle_elapsed = 0.0
             interruptible_sleep(STANDBY_POLL_INTERVAL)
             continue
 
         if not ping_host(target["ip"]):
             show("waiting_target", "待机监控：等待目标 PS5 上线...")
             wake_settle_until = 0.0
+            wake_settle_elapsed = 0.0
             interruptible_sleep(2.0)
             continue
 
-        # Rest-mode gate (issue #2).  A console in rest mode with "Stay
-        # Connected to the Internet" enabled answers ARP/ICMP with its ports
-        # closed, so ping alone cannot tell it from a booted-but-unexploited
-        # PS5.  DDP can: 620 Server Standby (or a not-ready reply) means the
-        # console must not be injected.  "awake" proceeds, and "unknown"
-        # (DDP/Remote Play unavailable) keeps the legacy port/ping behaviour
-        # so a disabled discovery service never blocks normal use.
-        ddp = probe_ddp_status(target["ip"])
+        # Rest-mode gate (issue #2), opt-in via ddp_gate.  A console in rest
+        # mode with "Stay Connected to the Internet" enabled answers ARP/ICMP
+        # with its ports closed, so ping alone cannot tell it from a
+        # booted-but-unexploited PS5.  DDP can: 620 Server Standby (or a
+        # not-ready reply) means the console must not be injected.  "awake"
+        # proceeds, and "unknown" (DDP/Remote Play unavailable) keeps the
+        # legacy port/ping behaviour so a disabled discovery service never
+        # blocks normal use.  When ddp_gate is off the probe is skipped
+        # entirely and the original fast port/ping path is used.
+        if cfg.get("ddp_gate"):
+            ddp = probe_ddp_status(target["ip"])
+        else:
+            ddp = {"state": "disabled", "detail": "未启用 DDP 待机检测"}
         if ddp["state"] in ("standby", "not_ready"):
             standby_seen = True
             wake_settle_until = 0.0
+            wake_settle_elapsed = 0.0
             show(
                 "standby",
                 "待机监控：PS5 处于%s（DDP %s），暂停注入"
@@ -1668,6 +1690,7 @@ def run_standby(cfg):
                 continue
             standby_seen = False
             wake_settle_until = 0.0
+            wake_settle_elapsed = WAKE_SETTLE_SECONDS
             log.info("待机监控：待机唤醒稳定等待结束，端口仍未监听，开始注入")
 
         if now < next_inject:
@@ -1749,6 +1772,8 @@ def run_standby(cfg):
 
         log.info("待机监控：注入成功")
         early_failures = 0
+        settle_elapsed = wake_settle_elapsed
+        wake_settle_elapsed = 0.0
         if STOP.is_set():
             finalize(
                 "stopped", "stopped",
@@ -1758,7 +1783,9 @@ def run_standby(cfg):
             return 0
 
         if cfg["payloads"]:
-            if not wait_before_payloads(cfg, result.get("exploit_elapsed")):
+            if not wait_before_payloads(
+                cfg, result.get("exploit_elapsed"), settle_elapsed
+            ):
                 finalize(
                     "stopped", "stopped",
                     "已手动停止（等待发送负载阶段）。",
@@ -1814,12 +1841,13 @@ def run_daemon(cfg):
     log.info(
         "配置：iface=%s firmware=%s target_ip=%s target_mac=%s payloads=%s "
         "timeout=%s payload_start_delay=%s payload_min_total=%s "
-        "pause_odhcpd=%s standby=%s",
+        "pause_odhcpd=%s standby=%s ddp_gate=%s",
         cfg["iface"], cfg["firmware"], cfg["target_ip"] or "(自动)",
         cfg["target_mac"] or "(自动)", ", ".join(cfg["payloads"]) or "(无)",
         cfg["timeout"], cfg["payload_start_delay"], cfg["payload_min_total"],
         "yes" if cfg["pause_odhcpd"] else "no",
         "yes" if cfg["standby"] else "no",
+        "yes" if cfg["ddp_gate"] else "no",
     )
 
     if cfg["standby"]:
@@ -2004,9 +2032,10 @@ def run_preflight():
         validate_config(cfg)
         _preflight_add(
             checks, "UCI 配置", True,
-            "iface=%s firmware=%s target_ip=%s target_mac=%s standby=%s"
+            "iface=%s firmware=%s target_ip=%s target_mac=%s standby=%s ddp_gate=%s"
             % (cfg["iface"], cfg["firmware"], cfg["target_ip"] or "(自动)",
-               cfg["target_mac"] or "(自动)", "yes" if cfg["standby"] else "no"),
+               cfg["target_mac"] or "(自动)", "yes" if cfg["standby"] else "no",
+               "yes" if cfg["ddp_gate"] else "no"),
         )
     except ConfigError as exc:
         _preflight_add(checks, "UCI 配置", False, str(exc), "在页面上修正配置后再试")
@@ -2080,27 +2109,34 @@ def run_preflight():
                        "开放" if elfldr_open else "关闭",
                        "（PS5 已越狱，待机模式下会暂停注入）" if busy else ""),
                 )
-                ddp = probe_ddp_status(target["ip"])
-                ddp_ok = ddp["state"] in ("awake", "unknown")
-                if ddp["state"] == "standby":
-                    ddp_hint = (
-                        "PS5 处于待机状态（保持网络连接时仍会应答 ping）；"
-                        "待机监控会暂停注入，开机后自动继续"
-                    )
-                elif ddp["state"] == "not_ready":
-                    ddp_hint = "PS5 未就绪（可能停在“上次未正常关机”提示界面），请在 PS5 上处理后重启"
-                elif ddp["state"] == "unknown":
-                    ddp_hint = (
-                        "无 DDP 回复：可能已关机、待机且未保持网络，或 DDP 服务不可用；"
-                        "待机监控将沿用端口/ping 判断"
+                if cfg["ddp_gate"]:
+                    ddp = probe_ddp_status(target["ip"])
+                    ddp_ok = ddp["state"] in ("awake", "unknown")
+                    if ddp["state"] == "standby":
+                        ddp_hint = (
+                            "PS5 处于待机状态（保持网络连接时仍会应答 ping）；"
+                            "待机监控会暂停注入，开机后自动继续"
+                        )
+                    elif ddp["state"] == "not_ready":
+                        ddp_hint = "PS5 未就绪（可能停在“上次未正常关机”提示界面），请在 PS5 上处理后重启"
+                    elif ddp["state"] == "unknown":
+                        ddp_hint = (
+                            "无 DDP 回复：可能已关机、待机且未保持网络，或 DDP 服务不可用；"
+                            "待机监控将沿用端口/ping 判断"
+                        )
+                    else:
+                        ddp_hint = ""
+                    _preflight_add(
+                        checks, "DDP 状态 (UDP %d)" % DDP_PORT, ddp_ok,
+                        "%s · %s" % (DDP_STATE_TEXT[ddp["state"]], ddp["detail"]),
+                        ddp_hint,
                     )
                 else:
-                    ddp_hint = ""
-                _preflight_add(
-                    checks, "DDP 状态 (UDP %d)" % DDP_PORT, ddp_ok,
-                    "%s · %s" % (DDP_STATE_TEXT[ddp["state"]], ddp["detail"]),
-                    ddp_hint,
-                )
+                    _preflight_add(
+                        checks, "DDP 待机检测 (UDP %d)" % DDP_PORT, True,
+                        "已关闭（遵循旧行为，不探测 DDP）",
+                        "PS5 开启了“保持网络连接”时建议开启，避免待机时被误注入",
+                    )
         marker = read_cold_boot_marker()
         _preflight_add(
             checks, "冷启动要求", marker is None,
@@ -2218,7 +2254,9 @@ def run_diagnostics():
             ddp = probe_ddp_status(target["ip"])
             section(
                 "DDP 状态 (UDP %d)" % DDP_PORT,
-                "%s · %s" % (DDP_STATE_TEXT[ddp["state"]], ddp["detail"]),
+                "%s · %s%s"
+                % (DDP_STATE_TEXT[ddp["state"]], ddp["detail"],
+                   "" if cfg.get("ddp_gate") else "（DDP 待机检测未启用）"),
             )
         elif target is None:
             section("目标解析", "未找到目标")

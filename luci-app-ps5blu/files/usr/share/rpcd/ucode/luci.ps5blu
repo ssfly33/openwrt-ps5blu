@@ -316,6 +316,7 @@ function save_config(request) {
 		payload_min_total: sprintf('%s', args.payload_min_total ?? '15'),
 		pause_odhcpd: is_true(args.pause_odhcpd) ? '1' : '0',
 		standby: is_true(args.standby ?? '1') ? '1' : '0',
+		ddp_gate: is_true(args.ddp_gate) ? '1' : '0',
 		verbose: is_true(args.verbose) ? '1' : '0',
 		payloads: as_list(args.payloads)
 	};
@@ -349,6 +350,7 @@ function save_config(request) {
 	uci.set(CONFIG, SECTION, 'payload_min_total', values.payload_min_total);
 	uci.set(CONFIG, SECTION, 'pause_odhcpd', values.pause_odhcpd);
 	uci.set(CONFIG, SECTION, 'standby', values.standby);
+	uci.set(CONFIG, SECTION, 'ddp_gate', values.ddp_gate);
 	uci.set(CONFIG, SECTION, 'verbose', values.verbose);
 	uci.set(CONFIG, SECTION, 'enabled', '0');
 
@@ -822,6 +824,7 @@ const methods = {
 		payload_min_total: '15',
 			pause_odhcpd: '1',
 			standby: '1',
+			ddp_gate: '0',
 			verbose: '0',
 			payloads: []
 		},
