@@ -56,6 +56,14 @@ STANDBY_POLL_INTERVAL = 5.0
 STANDBY_FAILURE_COOLDOWN = 15.0
 STANDBY_SUCCESS_COOLDOWN = 15.0
 PORT_PROBE_TIMEOUT = 0.8
+# A console waking from rest mode answers ARP/ICMP and DDP before the system
+# UI, DHCPv6 client and payload ports are ready.  Injecting during that window
+# made the exploit retry ASLR for ~66s and could freeze the console, and a
+# resumed console may bring pldmgr/elfldr back a few seconds after wake.  After
+# a standby -> awake transition wait this long, re-checking ports and DDP every
+# WAKE_SETTLE_POLL seconds, before injecting.
+WAKE_SETTLE_SECONDS = 25.0
+WAKE_SETTLE_POLL = 2.0
 WAIT_TARGET_LOG_INTERVAL = 60.0
 # PS5 device-discovery protocol (DDP, UDP 9302).  A console in rest mode with
 # "Stay Connected to the Internet" enabled still answers ARP/ICMP while its
@@ -1492,6 +1500,8 @@ def run_standby(cfg):
     cold_boot_pending = False
     seen_offline = False
     cold_boot_offline_logged = False
+    standby_seen = False
+    wake_settle_until = 0.0
 
     def show(phase, message, **fields):
         nonlocal last_visible
@@ -1572,6 +1582,7 @@ def run_standby(cfg):
 
         if target is None:
             show("waiting_target", "待机监控：等待目标 PS5 上线...")
+            wake_settle_until = 0.0
             try:
                 target = wait_for_target(cfg)
             except StopRequested:
@@ -1603,11 +1614,13 @@ def run_standby(cfg):
                 else "elfldr 端口 %d" % ELFLOADER_PORT
             )
             show("standby", "待机监控：%s 在线，暂停注入" % port_text)
+            wake_settle_until = 0.0
             interruptible_sleep(STANDBY_POLL_INTERVAL)
             continue
 
         if not ping_host(target["ip"]):
             show("waiting_target", "待机监控：等待目标 PS5 上线...")
+            wake_settle_until = 0.0
             interruptible_sleep(2.0)
             continue
 
@@ -1620,6 +1633,8 @@ def run_standby(cfg):
         # so a disabled discovery service never blocks normal use.
         ddp = probe_ddp_status(target["ip"])
         if ddp["state"] in ("standby", "not_ready"):
+            standby_seen = True
+            wake_settle_until = 0.0
             show(
                 "standby",
                 "待机监控：PS5 处于%s（DDP %s），暂停注入"
@@ -1629,6 +1644,32 @@ def run_standby(cfg):
             continue
 
         now = time.monotonic()
+        if standby_seen:
+            # PS5 just left rest mode.  Wait for the system to settle and
+            # re-check pldmgr/elfldr + DDP on every loop iteration (ports open
+            # or DDP back to 620/not_ready keeps it in standby); only inject
+            # once the settle window has passed with both ports still closed.
+            if wake_settle_until <= 0.0:
+                wake_settle_until = now + WAKE_SETTLE_SECONDS
+                log.info(
+                    "待机监控：PS5 已从待机唤醒，等待 %.0f 秒让系统就绪并复查端口/DDP",
+                    WAKE_SETTLE_SECONDS,
+                )
+            if now < wake_settle_until:
+                remaining = int(wake_settle_until - now + 0.999)
+                show(
+                    "standby",
+                    "待机监控：PS5 已从待机唤醒，等待系统就绪（剩余 %d 秒），"
+                    "就绪后复查端口再决定是否注入..." % remaining,
+                )
+                interruptible_sleep(
+                    min(WAKE_SETTLE_POLL, max(0.5, wake_settle_until - now))
+                )
+                continue
+            standby_seen = False
+            wake_settle_until = 0.0
+            log.info("待机监控：待机唤醒稳定等待结束，端口仍未监听，开始注入")
+
         if now < next_inject:
             interruptible_sleep(min(1.0, max(0.0, next_inject - now)))
             continue
