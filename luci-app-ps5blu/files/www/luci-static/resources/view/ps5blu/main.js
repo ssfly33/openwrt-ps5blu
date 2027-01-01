@@ -636,7 +636,7 @@ return view.extend({
 					label = '运行中 · 准备';
 					color = '#2563eb';
 				} else if (phase === 'needs_cold_boot') {
-					label = '等待 PS5 重启/就绪';
+					label = '等待冷启动';
 					color = '#c62828';
 				} else if (phase === 'starting') {
 					label = '启动中';
@@ -854,14 +854,14 @@ return view.extend({
 					throw new Error(result && result.error ? result.error : '操作失败');
 
 				notify(result.had_marker
-					? '已确认 PS5 已重启/已唤醒，等待状态已清除。'
-					: '没有待处理的等待状态。', 'info');
+					? '已确认 PS5 重启，冷启动要求已清除。'
+					: '没有待处理的冷启动要求。', 'info');
 
 				return callStatus().then(function(status) {
 					applyStatus(status);
 				});
 			}).catch(function(err) {
-				notify('清除等待状态失败：' + errorMessage(err), 'error');
+				notify('清除冷启动要求失败：' + errorMessage(err), 'error');
 			}).then(function() {
 				coldBootBusy = false;
 				updateControls();
@@ -1261,7 +1261,7 @@ return view.extend({
 			class: 'btn cbi-button cbi-button-action',
 			style: 'display:none;margin-top:8px',
 			click: onColdBootAck
-		}, '已重启/已唤醒 PS5（清除等待状态）');
+		}, '已重启 PS5（清除冷启动要求）');
 
 		const ifaceNames = interfaces.slice();
 		if (ifaceNames.indexOf(config.iface) < 0)
@@ -1585,7 +1585,7 @@ return view.extend({
 			row('elfldr 等待（秒）', payloadWaitInput, '范围 1–600，默认 45。等待第一个 ELF 端口就绪。'),
 			row('负载间隔（秒）', payloadDelayInput, '范围 0–100，默认 2。相邻负载之间的等待。'),
 			row('IPv6 服务', pauseOdhcpdField, '开启后，注入期间会暂停 odhcpd 并在结束后自动恢复。若局域网仍在使用 IPv6，请注意该短暂影响。'),
-			row('待机监控', standbyField, '开启后持续检测目标 PS5 的 pldmgr（TCP 8084）和 elfldr（TCP 9021）：任一端口在线时只监控、不注入；端口都关闭且 PS5 在线时才注入。关闭后保持一次注入完成即自动关闭的行为。'),
+			row('待机监控', standbyField, '开启后持续检测目标 PS5 的 pldmgr（TCP 8084）和 elfldr（TCP 9021）：任一端口在线时只监控、不注入；端口都关闭且 PS5 在线时才注入。注入前还会用 PS5 设备发现协议（DDP，UDP 9302）探测状态：PS5 处于待机（620 Server Standby）时暂停注入，开机后才注入。要让待机识别可靠，请在 PS5 设置中同时开启“保持网络连接”和“允许从网络开启 PS5”（两者不等价：保持网络可单独开启用于待机下载/更新，而网络唤醒需要两者都开启）。关闭后保持一次注入完成即自动关闭的行为。'),
 			row('详细日志', verboseField, null),
 			row('保存', E('div', {}, [
 				saveButton,
