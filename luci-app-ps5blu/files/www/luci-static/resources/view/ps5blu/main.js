@@ -636,7 +636,7 @@ return view.extend({
 					label = '运行中 · 准备';
 					color = '#2563eb';
 				} else if (phase === 'needs_cold_boot') {
-					label = '等待冷启动';
+					label = '等待 PS5 重启/就绪';
 					color = '#c62828';
 				} else if (phase === 'starting') {
 					label = '启动中';
@@ -854,14 +854,14 @@ return view.extend({
 					throw new Error(result && result.error ? result.error : '操作失败');
 
 				notify(result.had_marker
-					? '已确认 PS5 重启，冷启动要求已清除。'
-					: '没有待处理的冷启动要求。', 'info');
+					? '已确认 PS5 已重启/已唤醒，等待状态已清除。'
+					: '没有待处理的等待状态。', 'info');
 
 				return callStatus().then(function(status) {
 					applyStatus(status);
 				});
 			}).catch(function(err) {
-				notify('清除冷启动要求失败：' + errorMessage(err), 'error');
+				notify('清除等待状态失败：' + errorMessage(err), 'error');
 			}).then(function() {
 				coldBootBusy = false;
 				updateControls();
@@ -1261,7 +1261,7 @@ return view.extend({
 			class: 'btn cbi-button cbi-button-action',
 			style: 'display:none;margin-top:8px',
 			click: onColdBootAck
-		}, '已重启 PS5（清除冷启动要求）');
+		}, '已重启/已唤醒 PS5（清除等待状态）');
 
 		const ifaceNames = interfaces.slice();
 		if (ifaceNames.indexOf(config.iface) < 0)

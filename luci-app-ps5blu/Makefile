@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-ps5blu
-PKG_VERSION:=1.4.6
+PKG_VERSION:=1.4.7
 PKG_RELEASE:=1
 PKG_URL:=https://github.com/ssfly33/openwrt-ps5blu
 PKG_LICENSE:=GPL-3.0-only

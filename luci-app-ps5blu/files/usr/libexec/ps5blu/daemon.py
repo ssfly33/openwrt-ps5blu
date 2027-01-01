@@ -57,12 +57,20 @@ STANDBY_FAILURE_COOLDOWN = 15.0
 STANDBY_SUCCESS_COOLDOWN = 15.0
 PORT_PROBE_TIMEOUT = 0.8
 WAIT_TARGET_LOG_INTERVAL = 60.0
-# Failure handling: early failures (Solicit/ASLR/GOT leak) may be retried a
-# couple of times quickly; once the Relapse kernel stage has been reached a
-# failure is treated as "needs a cold boot" and no further injection is
-# attempted until the PS5 has been power-cycled (or the user confirms it).
+# Failure handling: early failures after a Solicit (ASLR/GOT leak) may be
+# retried a couple of times quickly; once the Relapse kernel stage has been
+# reached a failure is treated as "needs a cold boot" and no further injection
+# is attempted until the PS5 has been power-cycled (or the user confirms it).
+# A console in rest mode (or otherwise not ready) still answers ARP/ICMP while
+# ports 8084/9021 stay closed, so the standby loop would treat it as a booted
+# console and inject; such a console never answers the RAs with a DHCPv6
+# Solicit, so the injection is aborted quickly (SOLICIT_TIMEOUT) and the same
+# gate applies: no further injection until the PS5 has really booted (or the
+# user confirms it from LuCI).
 STANDBY_EARLY_RETRY_LIMIT = 2
 STANDBY_EARLY_RETRY_COOLDOWN = 5.0
+SOLICIT_TIMEOUT = 30.0
+PAYLOAD_READY_TIMEOUT = 10.0
 COLD_BOOT_MARKER_PATH = os.path.join(STATE_DIR, "needs_cold_boot.json")
 LATE_STAGE_MARKERS = (
     "sending rop overwrite",
@@ -303,12 +311,22 @@ def cold_boot_message(marker=None):
     if stage == "relapse":
         text = (
             "内核阶段（Relapse）注入失败，已停止注入；请完全重启 PS5（冷启动）"
-            "后自动恢复，或点击“已重启”按钮后继续。"
+            "后自动恢复，或点击“已重启/已唤醒”按钮后继续。"
+        )
+    elif stage == "not_ready":
+        text = (
+            "未收到 PS5 的 DHCPv6 响应（可能处于待机或未就绪状态），已停止注入；"
+            "请在 PS5 完全开机后点击“已重启/已唤醒”按钮继续，或等待 PS5 重新上线。"
+        )
+    elif stage == "payload_failed":
+        text = (
+            "已注入成功但负载未就绪，已停止注入；请重启 PS5 后自动恢复，"
+            "或点击“已重启/已唤醒”按钮后继续。"
         )
     else:
         text = (
             "多次注入失败，已停止注入；请重启 PS5 后自动恢复，"
-            "或点击“已重启”按钮后继续。"
+            "或点击“已重启/已唤醒”按钮后继续。"
         )
     if reason:
         text += "（%s）" % reason[:200]
@@ -358,7 +376,7 @@ def cold_boot_gate(cfg):
             return True
         else:
             update_state_if_changed(
-                message="%s（等待 PS5 完全重启：离线后重新上线）"
+                message="%s（等待 PS5 离线后重新上线）"
                 % cold_boot_message(marker)
             )
         interruptible_sleep(2.0)
@@ -804,6 +822,25 @@ def probe_standby_ports(ip):
     return pldmgr_open, elfldr_open
 
 
+def wait_for_jailbroken_signal(target, timeout=None):
+    """Wait for pldmgr/elfldr to listen after the payload was sent.
+
+    Returns (pldmgr_open, elfldr_open).  A PS5 that is not jailbroken (or a
+    payload that never started) leaves both ports closed; the caller must not
+    fall back into the re-inject loop in that case.
+    """
+    if timeout is None:
+        timeout = PAYLOAD_READY_TIMEOUT
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        pldmgr_open, elfldr_open = probe_standby_ports(target["ip"])
+        if pldmgr_open or elfldr_open:
+            return pldmgr_open, elfldr_open
+        if STOP.is_set() or time.monotonic() >= deadline:
+            return pldmgr_open, elfldr_open
+        interruptible_sleep(0.5)
+
+
 def wait_for_target(cfg):
     last_ping = 0.0
     last_log = time.monotonic()
@@ -959,6 +996,7 @@ def exploit_command(cfg, target):
         "--transport", "raw",
         "--ra-profile", "auto",
         "--payload", "relapse",
+        "--solicit-timeout", "%.0f" % SOLICIT_TIMEOUT,
     ]
     if cfg["verbose"]:
         command.append("-v")
@@ -1010,6 +1048,14 @@ def terminate_process_group(proc):
 
 def milestone_message(line):
     low = line.strip().lower()
+    if "trigger" in low and "test internet" in low:
+        return "请在 PS5 上执行“测试互联网连接”以触发 DHCPv6 Solicit"
+    if "no solicit" in low:
+        return "未收到 PS5 的 Solicit 响应（PS5 可能处于待机或未就绪状态）"
+    if "exploit failed" in low:
+        return "漏洞利用失败"
+    if "aslr bypass" in low:
+        return "正在等待 PS5 发送 Solicit（请在 PS5 上执行“测试互联网连接”）"
     if "solicit from" in low:
         return "已收到目标 PS5 的 DHCPv6 Solicit"
     if "aslr" in low and ("bypass" in low or "leak" in low):
@@ -1024,8 +1070,6 @@ def milestone_message(line):
         return "正在发送 relapse bootstrap..."
     if "kernel exploit" in low:
         return "内核漏洞利用成功，正在等待 elfldr..."
-    if "exploit failed" in low:
-        return "漏洞利用失败"
     return None
 
 
@@ -1040,6 +1084,7 @@ def run_exploit(proc, timeout_seconds):
         "exploit_elapsed": None,
         "reached_relapse": False,
         "failure_stage": "",
+        "no_solicit": False,
     }
 
     def reader():
@@ -1054,6 +1099,8 @@ def run_exploit(proc, timeout_seconds):
                 if match:
                     result["exploit_elapsed"] = float(match.group(1))
                 low = line.strip().lower()
+                if "no solicit" in low:
+                    result["no_solicit"] = True
                 if any(marker in low for marker in LATE_STAGE_MARKERS):
                     result["reached_relapse"] = True
                 stage = milestone_message(line)
@@ -1090,10 +1137,12 @@ def run_exploit(proc, timeout_seconds):
     )
     if result["success"] or result["stopped"]:
         result["failure_stage"] = ""
+    elif result["reached_relapse"]:
+        result["failure_stage"] = "relapse"
+    elif result["no_solicit"] or rc == 3:
+        result["failure_stage"] = "not_ready"
     else:
-        result["failure_stage"] = (
-            "relapse" if result["reached_relapse"] else "early"
-        )
+        result["failure_stage"] = "early"
     if result["timed_out"]:
         result["error"] = "注入超时（%d 秒）" % timeout_seconds
     elif result["stopped"]:
@@ -1133,6 +1182,7 @@ def inject(cfg, target, auto_disable=True):
         "exploit_elapsed": None,
         "auto_disable_failed": False,
         "failure_stage": "",
+        "no_solicit": False,
     }
     proc = None
     paused = False
@@ -1454,7 +1504,7 @@ def run_standby(cfg):
             if not online:
                 seen_offline = True
                 if not cold_boot_offline_logged:
-                    log.info("待机监控：PS5 已离线，等待重新上线以确认冷启动")
+                    log.info("待机监控：PS5 已离线，等待重新上线以清除等待状态")
                     cold_boot_offline_logged = True
                 show(
                     "needs_cold_boot",
@@ -1466,13 +1516,14 @@ def run_standby(cfg):
             if not seen_offline:
                 show(
                     "needs_cold_boot",
-                    "待机监控：%s（等待 PS5 完全重启：离线后重新上线）"
+                    "待机监控：%s（等待 PS5 离线后重新上线）"
                     % cold_boot_message(marker),
                     needs_cold_boot=True,
                 )
                 interruptible_sleep(2.0)
                 continue
-            log.info("待机监控：PS5 已离线并重新上线，冷启动完成，清除冷启动要求")
+            log.info("待机监控：PS5 已离线并重新上线，清除等待状态（stage=%s）",
+                     marker.get("stage") or "?")
             clear_cold_boot_marker()
             cold_boot_pending = False
             seen_offline = False
@@ -1480,7 +1531,7 @@ def run_standby(cfg):
             early_failures = 0
             next_inject = 0.0
         elif cold_boot_pending:
-            log.info("待机监控：冷启动要求已由用户确认，继续监控")
+            log.info("待机监控：等待状态已由用户确认，继续监控")
             update_state_if_changed(needs_cold_boot=False, failure_stage="")
             cold_boot_pending = False
             seen_offline = False
@@ -1517,6 +1568,11 @@ def run_standby(cfg):
                 )
                 interruptible_sleep(10.0)
                 continue
+            if target is None:
+                break
+            # Re-check the cold-boot/not-ready gate before touching the PS5
+            # again: the marker may have been written while we were waiting.
+            continue
 
         update_state_if_changed(target_ip=target["ip"], target_mac=target["mac"])
 
@@ -1573,6 +1629,28 @@ def run_standby(cfg):
                     "needs_cold_boot",
                     "注入失败（内核阶段），已停止注入；%s"
                     % cold_boot_message(marker),
+                    exploit_rc=result.get("rc"),
+                    failure_stage=stage,
+                )
+                seen_offline = False
+                cold_boot_offline_logged = False
+                cold_boot_pending = True
+                interruptible_sleep(1.0)
+                continue
+            if stage == "not_ready":
+                marker = write_cold_boot_marker(
+                    "not_ready",
+                    "%.0f 秒内未收到 Solicit：%s" % (SOLICIT_TIMEOUT, message),
+                    target,
+                )
+                log.error(
+                    "待机监控：%.0f 秒内未收到 PS5 的 Solicit，"
+                    "PS5 可能处于待机或未就绪状态，已停止注入：%s",
+                    SOLICIT_TIMEOUT, message,
+                )
+                show(
+                    "needs_cold_boot",
+                    cold_boot_message(marker),
                     exploit_rc=result.get("rc"),
                     failure_stage=stage,
                 )
@@ -1649,7 +1727,48 @@ def run_standby(cfg):
                 log.info("待机监控：负载阶段收到停止信号")
                 return 0
             if status != "success":
-                log.warning("待机监控：负载阶段未完全成功：%s", message)
+                # The exploit reported success but the payload did not go
+                # through.  Do not fall back into the re-inject loop: stop
+                # auto-injection and require a real boot / confirmation.
+                marker = write_cold_boot_marker(
+                    "payload_failed", "负载发送失败：%s" % message, target
+                )
+                log.error("待机监控：负载发送失败，已停止注入：%s", message)
+                show(
+                    "needs_cold_boot",
+                    cold_boot_message(marker),
+                    exploit_rc=0, payloads=payload_results,
+                    failure_stage="payload_failed",
+                )
+                seen_offline = False
+                cold_boot_offline_logged = False
+                cold_boot_pending = True
+                interruptible_sleep(1.0)
+                continue
+            pldmgr_open, elfldr_open = wait_for_jailbroken_signal(target)
+            if not (pldmgr_open or elfldr_open):
+                marker = write_cold_boot_marker(
+                    "payload_failed",
+                    "负载已发送，但 %.0f 秒内未检测到 pldmgr/elfldr 端口"
+                    % PAYLOAD_READY_TIMEOUT,
+                    target,
+                )
+                log.error(
+                    "待机监控：负载已发送，但 %.0f 秒内未检测到 pldmgr/elfldr 端口，"
+                    "已停止注入",
+                    PAYLOAD_READY_TIMEOUT,
+                )
+                show(
+                    "needs_cold_boot",
+                    cold_boot_message(marker),
+                    exploit_rc=0, payloads=payload_results,
+                    failure_stage="payload_failed",
+                )
+                seen_offline = False
+                cold_boot_offline_logged = False
+                cold_boot_pending = True
+                interruptible_sleep(1.0)
+                continue
             show(
                 "standby", message,
                 exploit_rc=0, payloads=payload_results,
@@ -1749,6 +1868,8 @@ def run_daemon(cfg):
         if stage == "relapse":
             marker = write_cold_boot_marker("relapse", message, target)
             message += "；" + cold_boot_message(marker)
+        elif stage == "not_ready":
+            message += "；PS5 可能处于待机或未就绪状态，请确认 PS5 已完全开机后重试"
         if auto_disable_failed:
             message += "；警告：自动关闭 UCI enabled 失败，请手动关闭"
         finalize(
@@ -1954,9 +2075,9 @@ def run_preflight():
                 )
         marker = read_cold_boot_marker()
         _preflight_add(
-            checks, "冷启动要求", marker is None,
+            checks, "等待状态（冷启动/待机/负载）", marker is None,
             cold_boot_message(marker) if marker is not None else "无",
-            "重启 PS5，或点击页面上的“已重启”按钮"
+            "重启 PS5，或点击页面上的“已重启/已唤醒”按钮"
             if marker is not None else "",
         )
         try:
@@ -2026,7 +2147,7 @@ def run_diagnostics():
     section("系统版本", _read_text("/etc/openwrt_release").strip())
     section("守护进程", ("运行中 (pid %d)" % pid) if pid else "未运行")
     section("状态文件", _read_text(STATE_PATH).strip() or "(无)")
-    section("冷启动标记", _read_text(COLD_BOOT_MARKER_PATH).strip() or "(无)")
+    section("等待状态标记", _read_text(COLD_BOOT_MARKER_PATH).strip() or "(无)")
     section("UCI 配置 ps5blu", _run_capture(["uci", "show", "ps5blu"]))
 
     try:
